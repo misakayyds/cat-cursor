@@ -10,6 +10,167 @@ use crate::pose::{
 };
 use crate::rig::SE;
 
+/// Bitmask of monitor edges eligible for off-screen retreat / return.
+pub const EDGE_LEFT: u8 = 1 << 0;
+pub const EDGE_RIGHT: u8 = 1 << 1;
+pub const EDGE_TOP: u8 = 1 << 2;
+pub const EDGE_BOTTOM: u8 = 1 << 3;
+pub const EDGE_ALL: u8 = EDGE_LEFT | EDGE_RIGHT | EDGE_TOP | EDGE_BOTTOM;
+
+// Per-side logical canvas clearances (relative to ANCHOR_X=120, ANCHOR_Y=170 on 240x244 canvas)
+// so the cat's entire body, ears, tail & shadow leave/enter the monitor bezel seamlessly.
+const CLEAR_LEFT: f32 = 122.0;
+const CLEAR_RIGHT: f32 = 122.0;
+const CLEAR_TOP: f32 = 78.0;
+const CLEAR_BOTTOM: f32 = 172.0;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ScreenEdge {
+    Left,
+    Right,
+    Top,
+    Bottom,
+}
+
+impl ScreenEdge {
+    #[inline]
+    pub const fn bit(self) -> u8 {
+        match self {
+            ScreenEdge::Left => EDGE_LEFT,
+            ScreenEdge::Right => EDGE_RIGHT,
+            ScreenEdge::Top => EDGE_TOP,
+            ScreenEdge::Bottom => EDGE_BOTTOM,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RetreatPhase {
+    /// Normal desktop cursor companion mode.
+    Active,
+    /// Fullscreen or cursor-capture active: cat is running off-screen along a random curved route.
+    Retreating,
+    /// Cat has completely exited the monitor bounds; overlay stays hidden at minimal CPU.
+    HiddenOffscreen,
+    /// Pointer recovered / fullscreen ended: cat is running back from off-screen to the live cursor.
+    Returning,
+}
+
+#[derive(Clone, Copy)]
+struct FastRng {
+    state: u64,
+    deterministic: bool,
+}
+
+impl FastRng {
+    fn from_entropy(seed_hint: u64) -> Self {
+        use std::collections::hash_map::RandomState;
+        use std::hash::{BuildHasher, Hasher};
+        let mut h = RandomState::new().build_hasher();
+        h.write_u64(seed_hint);
+        let mut s = h.finish() ^ 0x9E37_79B9_7F4A_7C15;
+        if s == 0 {
+            s = 0xD1B5_4A32_D192_ED03;
+        }
+        Self {
+            state: s,
+            deterministic: false,
+        }
+    }
+
+    #[cfg(test)]
+    fn seed(&mut self, seed: u64) {
+        self.state = if seed == 0 { 0x9E37_79B9_7F4A_7C15 } else { seed };
+        self.deterministic = true;
+    }
+
+    fn mix_entropy(&mut self, bits: u64) {
+        if !self.deterministic {
+            self.state ^= bits.wrapping_mul(0x9E37_79B9_7F4A_7C15);
+            if self.state == 0 {
+                self.state = 0xD1B5_4A32_D192_ED03;
+            }
+        }
+    }
+
+    fn next_u64(&mut self) -> u64 {
+        // SplitMix64 step
+        self.state = self.state.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.state;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    fn next_f32(&mut self) -> f32 {
+        ((self.next_u64() >> 40) as f32) * (1.0 / ((1u64 << 24) as f32))
+    }
+
+    fn range(&mut self, lo: f32, hi: f32) -> f32 {
+        lo + (hi - lo) * self.next_f32()
+    }
+}
+
+#[inline]
+fn eval_cubic_bezier(p0: (f32, f32), p1: (f32, f32), p2: (f32, f32), p3: (f32, f32), u: f32) -> (f32, f32) {
+    let t = clamp(u, 0.0, 1.0);
+    let m = 1.0 - t;
+    let m2 = m * m;
+    let m3 = m2 * m;
+    let t2 = t * t;
+    let t3 = t2 * t;
+    (
+        m3 * p0.0 + 3.0 * m2 * t * p1.0 + 3.0 * m * t2 * p2.0 + t3 * p3.0,
+        m3 * p0.1 + 3.0 * m2 * t * p1.1 + 3.0 * m * t2 * p2.1 + t3 * p3.1,
+    )
+}
+
+/// Piecewise C1 acceleration curve: smooth ease-in from 0..0.22, constant sprint speed 0.22..1.0.
+#[inline]
+fn retreat_progress(s: f32) -> f32 {
+    let s = clamp(s, 0.0, 1.0);
+    const A: f32 = 0.22;
+    const V: f32 = 1.0 / (1.0 - A * 0.5);
+    if s < A {
+        V * (s * s) / (2.0 * A)
+    } else {
+        V * (s - A * 0.5)
+    }
+}
+
+#[derive(Clone, Copy)]
+struct RetreatRoute {
+    p0: (f32, f32),
+    p1: (f32, f32),
+    p2: (f32, f32),
+    p3: (f32, f32),
+    t: f32,
+    dur: f32,
+    edge: ScreenEdge,
+    monitor: [f32; 4],
+    is_exterior: bool,
+}
+
+#[derive(Clone, Copy)]
+struct ReturnRoute {
+    start: (f32, f32),
+    goal: (f32, f32),
+    t: f32,
+    dur: f32,
+    arc_amp: f32,
+    from_offscreen: bool,
+    is_exterior: bool,
+}
+
+fn is_root_past_edge(rx: f32, ry: f32, mon: [f32; 4], edge: ScreenEdge, scale: f32) -> bool {
+    match edge {
+        ScreenEdge::Left => rx <= mon[0] - CLEAR_LEFT * scale,
+        ScreenEdge::Right => rx >= mon[2] + CLEAR_RIGHT * scale,
+        ScreenEdge::Top => ry <= mon[1] - CLEAR_TOP * scale,
+        ScreenEdge::Bottom => ry >= mon[3] + CLEAR_BOTTOM * scale,
+    }
+}
+
 fn se_pow() -> f32 {
     SE.powf(0.62)
 }
@@ -749,6 +910,15 @@ pub struct CatController {
     feet: [Option<GroundFoot>; 4],
     last_out: Option<FrameOutput>,
     pub events: Vec<ControllerEvent>,
+
+    // Fullscreen / cursor-capture random-route off-screen retreat & return
+    rng: FastRng,
+    retreat_phase: RetreatPhase,
+    retreat_route: Option<RetreatRoute>,
+    return_route: Option<ReturnRoute>,
+    last_retreat_edge: Option<ScreenEdge>,
+    last_retreat_exit_frac: f32,
+    last_retreat_monitor: [f32; 4],
 }
 
 impl CatController {
@@ -865,6 +1035,17 @@ impl CatController {
             feet: [None; 4],
             last_out: None,
             events: Vec::with_capacity(8),
+            rng: FastRng::from_entropy(
+                (start_x.to_bits() as u64)
+                    ^ ((start_y.to_bits() as u64) << 32)
+                    ^ (scale.to_bits() as u64),
+            ),
+            retreat_phase: RetreatPhase::Active,
+            retreat_route: None,
+            return_route: None,
+            last_retreat_edge: None,
+            last_retreat_exit_frac: 0.5,
+            last_retreat_monitor: [0.0; 4],
         }
     }
 
@@ -889,9 +1070,481 @@ impl CatController {
         self.reported_state
     }
 
+    pub fn retreat_phase(&self) -> RetreatPhase {
+        self.retreat_phase
+    }
+
+    #[cfg(test)]
+    pub fn seed_rng(&mut self, seed: u64) {
+        self.rng.seed(seed);
+    }
+
+    #[cfg(test)]
+    pub fn last_retreat_edge(&self) -> Option<ScreenEdge> {
+        self.last_retreat_edge
+    }
+
+    /// Overlay opacity multiplier (`1.0` on all normal and exterior screen-edge routes;
+    /// gently fades near the monitor boundary only if forced across a shared multi-monitor edge).
+    pub fn retreat_fade_alpha(&self) -> f32 {
+        match self.retreat_phase {
+            RetreatPhase::HiddenOffscreen => 0.0,
+            RetreatPhase::Retreating => {
+                if let Some(r) = self.retreat_route {
+                    if !r.is_exterior {
+                        let s = clamp(r.t / r.dur.max(0.01), 0.0, 1.0);
+                        return 1.0 - smoothstep(0.76, 0.98, s);
+                    }
+                }
+                1.0
+            }
+            RetreatPhase::Returning => {
+                if let Some(r) = self.return_route {
+                    if r.from_offscreen && !r.is_exterior {
+                        let s = clamp(r.t / r.dur.max(0.01), 0.0, 1.0);
+                        return smoothstep(0.02, 0.24, s);
+                    }
+                }
+                1.0
+            }
+            RetreatPhase::Active => 1.0,
+        }
+    }
+
+    /// Cancel any active retreat/return immediately (used on explicit tray-menu actions).
+    pub fn cancel_retreat_immediate(&mut self) {
+        self.retreat_phase = RetreatPhase::Active;
+        self.retreat_route = None;
+        self.return_route = None;
+    }
+
+    fn sync_offscreen_spawn(&mut self, sx: f32, sy: f32, yaw: f32, now_ms: f64) {
+        if now_ms.is_finite() {
+            self.now_ms = self.now_ms.max(now_ms);
+        }
+        let rx = self.px_to_gx(sx);
+        let rz = self.py_to_gz(sy);
+        let tx = rx + self.facts.reach * yaw.sin();
+        let tz = rz + self.facts.reach * yaw.cos();
+
+        self.root_x = rx;
+        self.root_z = rz;
+        self.target_x = tx;
+        self.target_z = tz;
+        self.yaw = wrap_angle(yaw);
+        self.aim_yaw = self.yaw;
+        self.yaw_v = 0.0;
+        self.turn_sign = 0.0;
+        self.vel_x = 0.0;
+        self.vel_z = 0.0;
+        self.speed_sm = 0.0;
+        self.gait = ClipId::Idle;
+        self.idle_phase = 0.0;
+        self.walk_off_t = 0.0;
+        self.run_on_t = 0.0;
+        self.overdrive = 0.0;
+        self.air_hop = 0.0;
+        self.wake_hop = 0.0;
+        self.back_push = 0.0;
+        self.sidestep_mode = false;
+        self.sidestep_dir = 0.0;
+        self.dash = None;
+        self.dash_clicks = None;
+        self.strike = None;
+        self.strike_queue.clear();
+        self.circle_demo = None;
+        self.turn_target = None;
+        self.pending_rest = None;
+        self.pending_shake = None;
+        self.grab = None;
+        self.meow = None;
+        self.loading_demo_ms = 0.0;
+        self.roll.demo_ms = -1e9;
+        self.roll.until_ms = -1e9;
+        self.hist.clear();
+        self.shake.reset();
+        self.shake_read = ShakeRead::default();
+        self.hold_w = 0.0;
+        self.hold_x = tx;
+        self.hold_z = tz;
+        self.quiet_t = 0.0;
+        self.action = MainAction {
+            name: ClipId::Idle,
+            t: 0.0,
+            full: true,
+            hx: tx,
+            hz: tz,
+            len: 40.0,
+            far: 0.0,
+            v: 0.0,
+            sum: 0.0,
+        };
+        let idle0 = eval_clip(ClipId::Idle, 0.0, self.yaw);
+        idle0.write_blend_vec(&mut self.cur_vec);
+        self.prev_vec = self.cur_vec;
+        self.work_vec = self.cur_vec;
+        self.blend = None;
+        self.spring = FollowSpring {
+            w: 1.0,
+            ..FollowSpring::default()
+        };
+        self.feet = [None; 4];
+        self.last_out = None;
+    }
+
+    /// Begin a randomized curved sprint off `monitor_rect` (`[left, top, right, bottom]`).
+    /// `exterior_edges` is a bitmask of `EDGE_*` flags that border physical space (no adjacent monitor).
+    pub fn start_retreat(&mut self, monitor_rect: [f32; 4], exterior_edges: u8) {
+        if matches!(
+            self.retreat_phase,
+            RetreatPhase::Retreating | RetreatPhase::HiddenOffscreen
+        ) {
+            return;
+        }
+
+        let s = self.scale.max(0.5);
+        let [ml, mt, mr, mb] = monitor_rect;
+        let mon_w = (mr - ml).max(320.0);
+        let mon_h = (mb - mt).max(240.0);
+
+        self.rng.mix_entropy(
+            self.now_ms.to_bits()
+                ^ ((self.root_x.to_bits() as u64) << 17)
+                ^ ((self.root_z.to_bits() as u64) << 41),
+        );
+
+        // Clear any modal/interactive overlays so locomotion sprints cleanly off-screen
+        self.grab = None;
+        self.strike = None;
+        self.strike_queue.clear();
+        self.dash_clicks = None;
+        self.circle_demo = None;
+        self.turn_target = None;
+        self.pending_rest = None;
+        self.pending_shake = None;
+        self.dash = None;
+        self.loading_demo_ms = 0.0;
+        self.roll.demo_ms = -1e9;
+        self.roll.until_ms = -1e9;
+        self.hold_w = 0.0;
+        self.shake.reset();
+        self.shake_read = ShakeRead::default();
+        self.return_route = None;
+
+        if matches!(self.action.name, ClipId::Sleep | ClipId::LieDown) {
+            self.interrupt_rest(true);
+        } else if self.action.name != ClipId::Idle {
+            self.switch_action(ClipId::Idle, 0.14, 0.0);
+            self.idle_phase = 0.0;
+            self.gait = ClipId::Idle;
+        }
+
+        // Start directly from the cat's current front-paw anchor (not a possibly warped game cursor)
+        let p0 = (
+            self.gx_to_px(self.root_x + self.facts.reach * self.yaw.sin()),
+            self.gz_to_py(self.root_z + self.facts.reach * self.yaw.cos()),
+        );
+        self.target_x = self.px_to_gx(p0.0);
+        self.target_z = self.py_to_gz(p0.1);
+
+        let pool = if exterior_edges != 0 {
+            exterior_edges
+        } else {
+            EDGE_ALL
+        };
+        let mut edges = [ScreenEdge::Left; 4];
+        let mut n_edges = 0usize;
+        for edge in [
+            ScreenEdge::Left,
+            ScreenEdge::Right,
+            ScreenEdge::Top,
+            ScreenEdge::Bottom,
+        ] {
+            if (pool & edge.bit()) != 0 {
+                edges[n_edges] = edge;
+                n_edges += 1;
+            }
+        }
+        let edge = edges[(self.rng.next_u64() as usize) % n_edges.max(1)];
+        let is_exterior = (exterior_edges & edge.bit()) != 0;
+
+        let exit_frac = self.rng.range(0.12, 0.88);
+        let p3 = match edge {
+            ScreenEdge::Left => (
+                ml - (CLEAR_LEFT + 104.0) * s,
+                mt + mon_h * exit_frac,
+            ),
+            ScreenEdge::Right => (
+                mr + (CLEAR_RIGHT + 104.0) * s,
+                mt + mon_h * exit_frac,
+            ),
+            ScreenEdge::Top => (
+                ml + mon_w * exit_frac,
+                mt - (CLEAR_TOP + 56.0) * s,
+            ),
+            ScreenEdge::Bottom => (
+                ml + mon_w * exit_frac,
+                mb + (CLEAR_BOTTOM + 56.0) * s,
+            ),
+        };
+
+        let dx = p3.0 - p0.0;
+        let dy = p3.1 - p0.1;
+        let dist = dx.hypot(dy).max(1.0);
+        let nx = -dy / dist;
+        let ny = dx / dist;
+        let side = if self.rng.next_f32() < 0.5 { 1.0 } else { -1.0 };
+
+        let (mut p1, mut p2) = match self.rng.next_u64() % 3 {
+            // Style 0: wide playful sweeping arc
+            0 => {
+                let a1 = side * dist * self.rng.range(0.20, 0.38);
+                let a2 = side * dist * self.rng.range(0.18, 0.34);
+                (
+                    (p0.0 + 0.32 * dx + nx * a1, p0.1 + 0.32 * dy + ny * a1),
+                    (p0.0 + 0.68 * dx + nx * a2, p0.1 + 0.68 * dy + ny * a2),
+                )
+            }
+            // Style 1: S-curve zigzag weave
+            1 => {
+                let a1 = side * dist * self.rng.range(0.24, 0.40);
+                let a2 = -side * dist * self.rng.range(0.18, 0.34);
+                (
+                    (p0.0 + 0.30 * dx + nx * a1, p0.1 + 0.30 * dy + ny * a1),
+                    (p0.0 + 0.70 * dx + nx * a2, p0.1 + 0.70 * dy + ny * a2),
+                )
+            }
+            // Style 2: current-heading curved breakout into diagonal sprint
+            _ => {
+                let fx = self.yaw.sin();
+                let fy = self.yaw.cos() * SE;
+                let flen = fx.hypot(fy).max(1e-4);
+                let lead = (dist * self.rng.range(0.22, 0.36)).min(340.0 * s);
+                let a1 = side * dist * self.rng.range(0.08, 0.16);
+                let a2 = side * dist * self.rng.range(0.14, 0.28);
+                (
+                    (
+                        p0.0 + (fx / flen) * lead + nx * a1,
+                        p0.1 + (fy / flen) * lead + ny * a1,
+                    ),
+                    (p0.0 + 0.66 * dx + nx * a2, p0.1 + 0.66 * dy + ny * a2),
+                )
+            }
+        };
+
+        // Keep control points inside the monitor on the perpendicular & opposite edges so the
+        // arc stays visible without kinking backward when departing close to the chosen exit edge.
+        let pad_x = (56.0 * s).min(mon_w * 0.25);
+        let pad_y = (56.0 * s).min(mon_h * 0.25);
+        if p0.0 >= ml && p0.0 <= mr && p0.1 >= mt && p0.1 <= mb {
+            let clamp_ctrl = |pt: &mut (f32, f32), px_pad: f32, py_pad: f32| match edge {
+                ScreenEdge::Left => {
+                    pt.0 = pt.0.min(mr - px_pad);
+                    pt.1 = clamp(pt.1, mt + py_pad, mb - py_pad);
+                }
+                ScreenEdge::Right => {
+                    pt.0 = pt.0.max(ml + px_pad);
+                    pt.1 = clamp(pt.1, mt + py_pad, mb - py_pad);
+                }
+                ScreenEdge::Top => {
+                    pt.0 = clamp(pt.0, ml + px_pad, mr - px_pad);
+                    pt.1 = pt.1.min(mb - py_pad);
+                }
+                ScreenEdge::Bottom => {
+                    pt.0 = clamp(pt.0, ml + px_pad, mr - px_pad);
+                    pt.1 = pt.1.max(mt + py_pad);
+                }
+            };
+            clamp_ctrl(&mut p1, pad_x, pad_y);
+            clamp_ctrl(&mut p2, pad_x * 0.5, pad_y * 0.5);
+        }
+
+        // Measure approximate Bézier arc length for consistent visual sprint cadence across 1080p..4K
+        let mut arc_len = 0.0f32;
+        let mut prev_pt = p0;
+        for step in 1..=12 {
+            let pt = eval_cubic_bezier(p0, p1, p2, p3, step as f32 / 12.0);
+            arc_len += (pt.0 - prev_pt.0).hypot(pt.1 - prev_pt.1);
+            prev_pt = pt;
+        }
+        let speed_px = self.rng.range(640.0, 860.0) * s;
+        let dur = clamp(arc_len / speed_px.max(1.0), 0.50, 1.45);
+
+        self.retreat_route = Some(RetreatRoute {
+            p0,
+            p1,
+            p2,
+            p3,
+            t: 0.0,
+            dur,
+            edge,
+            monitor: monitor_rect,
+            is_exterior,
+        });
+        self.last_retreat_edge = Some(edge);
+        self.last_retreat_exit_frac = exit_frac;
+        self.last_retreat_monitor = monitor_rect;
+        self.retreat_phase = RetreatPhase::Retreating;
+    }
+
+    /// Run back smoothly to the live pointer position `(cur_x, cur_y)` from off-screen
+    /// (or smoothly turn around mid-escape if still `Retreating`).
+    pub fn start_return(
+        &mut self,
+        monitor_rect: [f32; 4],
+        exterior_edges: u8,
+        cur_x: f32,
+        cur_y: f32,
+        now_ms: f64,
+    ) {
+        if cur_x.is_finite() && cur_y.is_finite() {
+            self.cur_x = clamp(cur_x, self.bounds_min_x, self.bounds_max_x);
+            self.cur_y = clamp(cur_y, self.bounds_min_y, self.bounds_max_y);
+            self.cur_seen = true;
+        }
+        if now_ms.is_finite() {
+            self.now_ms = self.now_ms.max(now_ms);
+            self.cur_t = Some(self.now_ms);
+        }
+
+        match self.retreat_phase {
+            RetreatPhase::Active | RetreatPhase::Returning => {}
+            RetreatPhase::Retreating => {
+                // Mid-escape reversal: turn around smoothly from current spot without teleporting
+                self.retreat_route = None;
+                self.dash = None;
+                let start = (
+                    self.gx_to_px(self.target_x),
+                    self.gz_to_py(self.target_z),
+                );
+                let dist = (self.cur_x - start.0).hypot(self.cur_y - start.1);
+                let s = self.scale.max(0.5);
+                let dur = clamp(dist / (720.0 * s), 0.22, 0.78);
+                let side = if self.rng.next_f32() < 0.5 { 1.0 } else { -1.0 };
+                self.return_route = Some(ReturnRoute {
+                    start,
+                    goal: (self.cur_x, self.cur_y),
+                    t: 0.0,
+                    dur,
+                    arc_amp: side * self.rng.range(0.06, 0.14),
+                    from_offscreen: false,
+                    is_exterior: true,
+                });
+                self.retreat_phase = RetreatPhase::Returning;
+            }
+            RetreatPhase::HiddenOffscreen => {
+                self.dash = None;
+                let s = self.scale.max(0.5);
+                let [ml, mt, mr, mb] = monitor_rect;
+                let mon_w = (mr - ml).max(320.0);
+                let mon_h = (mb - mt).max(240.0);
+                let pool = if exterior_edges != 0 {
+                    exterior_edges
+                } else {
+                    EDGE_ALL
+                };
+
+                self.rng.mix_entropy(
+                    self.now_ms.to_bits()
+                        ^ ((self.cur_x.to_bits() as u64) << 11)
+                        ^ ((self.cur_y.to_bits() as u64) << 37),
+                );
+
+                let same_mon = (0..4)
+                    .all(|i| (monitor_rect[i] - self.last_retreat_monitor[i]).abs() < 2.0);
+                let edge = if let Some(prev) = self.last_retreat_edge {
+                    if same_mon && (pool & prev.bit()) != 0 {
+                        prev
+                    } else {
+                        self.pick_return_edge(monitor_rect, pool)
+                    }
+                } else {
+                    self.pick_return_edge(monitor_rect, pool)
+                };
+                let is_exterior = (exterior_edges & edge.bit()) != 0;
+
+                // Blend entry coordinate between previous exit position and cursor projection
+                let cur_frac_x = clamp((self.cur_x - ml) / mon_w, 0.12, 0.88);
+                let cur_frac_y = clamp((self.cur_y - mt) / mon_h, 0.12, 0.88);
+                let jitter = self.rng.range(-0.14, 0.14);
+                let frac_along = if same_mon && self.last_retreat_edge == Some(edge) {
+                    let cur_f = match edge {
+                        ScreenEdge::Left | ScreenEdge::Right => cur_frac_y,
+                        ScreenEdge::Top | ScreenEdge::Bottom => cur_frac_x,
+                    };
+                    clamp(mix(self.last_retreat_exit_frac, cur_f, 0.45) + jitter, 0.10, 0.90)
+                } else {
+                    let cur_f = match edge {
+                        ScreenEdge::Left | ScreenEdge::Right => cur_frac_y,
+                        ScreenEdge::Top | ScreenEdge::Bottom => cur_frac_x,
+                    };
+                    clamp(cur_f + jitter, 0.10, 0.90)
+                };
+
+                let (sx, sy) = match edge {
+                    ScreenEdge::Left => (ml - (CLEAR_LEFT + 4.0) * s, mt + mon_h * frac_along),
+                    ScreenEdge::Right => (mr + (CLEAR_RIGHT + 4.0) * s, mt + mon_h * frac_along),
+                    ScreenEdge::Top => (ml + mon_w * frac_along, mt - (CLEAR_TOP + 4.0) * s),
+                    ScreenEdge::Bottom => (ml + mon_w * frac_along, mb + (CLEAR_BOTTOM + 4.0) * s),
+                };
+
+                let entry_yaw = (self.px_to_gx(self.cur_x) - self.px_to_gx(sx))
+                    .atan2(self.py_to_gz(self.cur_y) - self.py_to_gz(sy));
+                self.sync_offscreen_spawn(sx, sy, entry_yaw, now_ms);
+
+                let start = (
+                    self.gx_to_px(self.target_x),
+                    self.gz_to_py(self.target_z),
+                );
+                let dist = (self.cur_x - start.0).hypot(self.cur_y - start.1);
+                let dur = clamp(dist / (780.0 * s), 0.42, 1.05);
+                let side = if self.rng.next_f32() < 0.5 { 1.0 } else { -1.0 };
+                self.return_route = Some(ReturnRoute {
+                    start,
+                    goal: (self.cur_x, self.cur_y),
+                    t: 0.0,
+                    dur,
+                    arc_amp: side * self.rng.range(0.10, 0.22),
+                    from_offscreen: true,
+                    is_exterior,
+                });
+                self.retreat_phase = RetreatPhase::Returning;
+            }
+        }
+    }
+
+    fn pick_return_edge(&mut self, monitor_rect: [f32; 4], pool: u8) -> ScreenEdge {
+        let [ml, mt, mr, mb] = monitor_rect;
+        let mut scored = [(0.0f32, ScreenEdge::Left); 4];
+        let mut n = 0usize;
+        let candidates = [
+            ((self.cur_x - ml).abs(), ScreenEdge::Left),
+            ((mr - self.cur_x).abs(), ScreenEdge::Right),
+            ((self.cur_y - mt).abs(), ScreenEdge::Top),
+            ((mb - self.cur_y).abs(), ScreenEdge::Bottom),
+        ];
+        for (d, edge) in candidates {
+            if (pool & edge.bit()) != 0 {
+                scored[n] = (d, edge);
+                n += 1;
+            }
+        }
+        if n == 0 {
+            return ScreenEdge::Left;
+        }
+        scored[..n].sort_by(|a, b| a.0.total_cmp(&b.0));
+        // Pick randomly among the 2 nearest eligible edges for snappy yet varied re-entry
+        let pick_n = n.min(2);
+        scored[(self.rng.next_u64() as usize) % pick_n].1
+    }
+
+    pub fn root_screen_pos(&self) -> (f32, f32) {
+        (self.gx_to_px(self.root_x), self.gz_to_py(self.root_z))
+    }
+
     #[cfg(test)]
     pub fn root_screen(&self) -> (f32, f32) {
-        (self.gx_to_px(self.root_x), self.gz_to_py(self.root_z))
+        self.root_screen_pos()
     }
 
     pub fn set_dpi_scale(&mut self, dpi_scale: f32) {
@@ -912,12 +1565,55 @@ impl CatController {
             self.cur_y = ny;
             self.hist.clear();
             self.shake.reset();
-            self.start_dash();
+            if self.retreat_phase == RetreatPhase::Active {
+                self.start_dash();
+            }
         }
     }
 
     pub fn set_scale(&mut self, new_scale: f32) {
         if !new_scale.is_finite() || new_scale <= 0.0 || (new_scale - self.scale).abs() < 1e-5 {
+            return;
+        }
+        let old_scale = self.scale;
+        if self.retreat_phase != RetreatPhase::Active {
+            // Preserve absolute screen-pixel positions of root/target/feet so changing scale or
+            // crossing mixed-DPI monitors mid-retreat/mid-return never teleports the cat.
+            let ratio = old_scale / new_scale;
+            self.scale = new_scale;
+            self.root_x *= ratio;
+            self.root_z *= ratio;
+            self.target_x *= ratio;
+            self.target_z *= ratio;
+            self.hold_x *= ratio;
+            self.hold_z *= ratio;
+            self.action.hx *= ratio;
+            self.action.hz *= ratio;
+            for f in self.feet.iter_mut().flatten() {
+                f.x *= ratio;
+                f.z *= ratio;
+                f.bx *= ratio;
+                f.bz *= ratio;
+                if let Some(ref mut st) = f.step {
+                    st.x *= ratio;
+                    st.z *= ratio;
+                    if let Some(ref mut tx) = st.tx {
+                        *tx *= ratio;
+                    }
+                    if let Some(ref mut tz) = st.tz {
+                        *tz *= ratio;
+                    }
+                }
+            }
+            if let Some(ref mut r) = self.retreat_route {
+                let s = new_scale.max(0.5);
+                match r.edge {
+                    ScreenEdge::Left => r.p3.0 = r.p3.0.min(r.monitor[0] - (CLEAR_LEFT + 104.0) * s),
+                    ScreenEdge::Right => r.p3.0 = r.p3.0.max(r.monitor[2] + (CLEAR_RIGHT + 104.0) * s),
+                    ScreenEdge::Top => r.p3.1 = r.p3.1.min(r.monitor[1] - (CLEAR_TOP + 56.0) * s),
+                    ScreenEdge::Bottom => r.p3.1 = r.p3.1.max(r.monitor[3] + (CLEAR_BOTTOM + 56.0) * s),
+                }
+            }
             return;
         }
         let qx = self.px_to_gx(self.cur_x);
@@ -1073,6 +1769,9 @@ impl CatController {
         self.strike_queue.clear();
         self.circle_demo = None;
         self.turn_target = None;
+        self.retreat_phase = RetreatPhase::Active;
+        self.retreat_route = None;
+        self.return_route = None;
         self.hist.clear();
         self.shake.reset();
         self.shake_read = ShakeRead::default();
@@ -1138,6 +1837,9 @@ impl CatController {
         self.cur_y = y;
         self.cur_t = Some(m);
         self.cur_seen = true;
+        if self.retreat_phase != RetreatPhase::Active {
+            return;
+        }
         if jumped {
             self.start_dash();
             self.shake.reset();
@@ -1184,6 +1886,9 @@ impl CatController {
     }
 
     pub fn scroll(&mut self, dx: f32, dy: f32, t_ms: Option<f64>) {
+        if self.retreat_phase != RetreatPhase::Active {
+            return;
+        }
         let p = if dy.abs() >= dx.abs() { dy } else { dx };
         if p == 0.0 || !p.is_finite() {
             return;
@@ -1200,6 +1905,9 @@ impl CatController {
     pub fn press(&mut self, side: PawSide, x: Option<f32>, y: Option<f32>, t_ms: Option<f64>) {
         if let (Some(px), Some(py)) = (x, y) {
             self.pointer_move(px, py, t_ms);
+        }
+        if self.retreat_phase != RetreatPhase::Active {
+            return;
         }
         self.circle_demo = None;
         self.pending_rest = None;
@@ -1337,7 +2045,7 @@ impl CatController {
     }
 
     pub fn grab(&mut self, height: f32, dy: f32, until_ms: f64) -> bool {
-        if self.action.name == ClipId::SpinFall {
+        if self.retreat_phase != RetreatPhase::Active || self.action.name == ClipId::SpinFall {
             return false;
         }
         self.circle_demo = None;
@@ -1782,6 +2490,30 @@ impl CatController {
             dt = 1e-4;
         }
 
+        if self.retreat_phase == RetreatPhase::HiddenOffscreen {
+            if let Some(last) = self.last_out {
+                return last;
+            }
+            let mut pose = eval_clip(ClipId::Idle, 0.0, self.yaw);
+            pose.root.yaw += self.yaw;
+            let out = FrameOutput {
+                pose,
+                x: self.gx_to_px(self.root_x),
+                y: self.gz_to_py(self.root_z),
+                scale: self.scale,
+                state: ClipId::Idle,
+                hotspot: (self.cur_x, self.cur_y),
+                away: 0.0,
+            };
+            self.last_out = Some(out);
+            return out;
+        }
+
+        let route_active = matches!(
+            self.retreat_phase,
+            RetreatPhase::Retreating | RetreatPhase::Returning
+        );
+
         let dpi = self.dpi_scale;
         let (mvx, mvy) = self.cursor_velocity();
         let cur_spd = mvx.hypot(mvy) / dpi;
@@ -1814,24 +2546,28 @@ impl CatController {
             }
         }
 
-        if let Some(shake_clip) = self.pending_shake.take() {
-            if !(shake_clip == ClipId::Purr360 && self.action.name == ClipId::SpinFall) {
-                self.strike = None;
-                self.strike_queue.clear();
-                self.dash_clicks = None;
-                self.turn_target = None;
-                self.circle_demo = None;
-                self.dash = None;
-                self.switch_action(shake_clip, 0.1, 0.0);
-                self.action.hx = if self.hold_w > 0.0 { self.hold_x } else { self.target_x };
-                self.action.hz = if self.hold_w > 0.0 { self.hold_z } else { self.target_z };
-                self.action.len = self.px_to_gx(if self.shake_read.len > 0.0 { self.shake_read.len } else { 40.0 });
-                if shake_clip == ClipId::Purr360 {
-                    self.shake_armed = true;
-                    self.action.far = 0.0;
+        if !route_active {
+            if let Some(shake_clip) = self.pending_shake.take() {
+                if !(shake_clip == ClipId::Purr360 && self.action.name == ClipId::SpinFall) {
+                    self.strike = None;
+                    self.strike_queue.clear();
+                    self.dash_clicks = None;
+                    self.turn_target = None;
+                    self.circle_demo = None;
+                    self.dash = None;
+                    self.switch_action(shake_clip, 0.1, 0.0);
+                    self.action.hx = if self.hold_w > 0.0 { self.hold_x } else { self.target_x };
+                    self.action.hz = if self.hold_w > 0.0 { self.hold_z } else { self.target_z };
+                    self.action.len = self.px_to_gx(if self.shake_read.len > 0.0 { self.shake_read.len } else { 40.0 });
+                    if shake_clip == ClipId::Purr360 {
+                        self.shake_armed = true;
+                        self.action.far = 0.0;
+                    }
+                    self.shake_latched = true;
                 }
-                self.shake_latched = true;
             }
+        } else {
+            self.pending_shake = None;
         }
 
         let target_roll_rate = if self.now_ms < self.roll.demo_ms {
@@ -1841,7 +2577,7 @@ impl CatController {
         };
         self.roll.rate += (target_roll_rate - self.roll.rate) * (1.0 - (-dt / 0.14).exp());
         self.roll.d = 0.0;
-        let scrolling = self.now_ms < self.roll.until_ms;
+        let scrolling = !route_active && self.now_ms < self.roll.until_ms;
 
         if scrolling
             && self.action.name != ClipId::Roll
@@ -1866,7 +2602,7 @@ impl CatController {
         }
 
         // Advance active action timer
-        let want_load = self.loading_flag || self.now_ms < self.loading_demo_ms;
+        let want_load = !route_active && (self.loading_flag || self.now_ms < self.loading_demo_ms);
         let cur_name = self.action.name;
         let dur = if self.reduced_motion && cur_name.is_shake() {
             1.5
@@ -1999,11 +2735,16 @@ impl CatController {
                 self.turn_target = None;
             }
         }
-        if self.strike.is_some() || self.dash.is_some() || self.circle_demo.is_some() {
+        if route_active
+            || self.strike.is_some()
+            || self.dash.is_some()
+            || self.circle_demo.is_some()
+        {
             self.quiet_t = self.quiet_t.min(0.05);
         }
 
-        let hold_active = self.grab.is_none()
+        let hold_active = !route_active
+            && self.grab.is_none()
             && self.shake_read.n >= 2
             && !self.action.name.is_shake()
             && self.circle_demo.is_none();
@@ -2069,8 +2810,59 @@ impl CatController {
                 self.circle_demo = None;
             }
         }
+        if self.retreat_phase == RetreatPhase::Retreating {
+            if let Some(ref mut r) = self.retreat_route {
+                r.t += dt;
+                let s = (r.t / r.dur.max(0.01)).min(1.0);
+                let u = retreat_progress(s);
+                let pt = eval_cubic_bezier(r.p0, r.p1, r.p2, r.p3, u);
+                let kx = self.px_to_gx(pt.0);
+                let kz = self.py_to_gz(pt.1);
+                s_vx = (kx - self.target_x) / dt;
+                s_vz = (kz - self.target_z) / dt;
+                rax = kx;
+                raz = kz;
+            }
+        } else if self.retreat_phase == RetreatPhase::Returning {
+            if let Some(ref mut ret) = self.return_route {
+                ret.t += dt;
+                // Smoothly chase sudden cursor teleports so the cat never snaps in a single frame
+                let gx = self.cur_x - ret.goal.0;
+                let gy = self.cur_y - ret.goal.1;
+                let gd = gx.hypot(gy);
+                let max_goal_step = (2200.0 * self.scale.max(0.5)) * dt;
+                if gd <= max_goal_step || gd < 1e-4 {
+                    ret.goal = (self.cur_x, self.cur_y);
+                } else {
+                    let f = max_goal_step / gd;
+                    ret.goal.0 += gx * f;
+                    ret.goal.1 += gy * f;
+                }
+                let s = (ret.t / ret.dur.max(0.01)).min(1.0);
+                let u = if ret.from_offscreen {
+                    1.0 - (1.0 - s).powf(1.55)
+                } else {
+                    smoothstep(0.0, 1.0, s)
+                };
+                let end = ret.goal;
+                let dx = end.0 - ret.start.0;
+                let dy = end.1 - ret.start.1;
+                let d = dx.hypot(dy).max(1.0);
+                let nx = -dy / d;
+                let ny = dx / d;
+                let bow = ret.arc_amp * d.min(500.0 * self.scale) * (PI * u).sin();
+                let px = mix(ret.start.0, end.0, u) + nx * bow;
+                let py = mix(ret.start.1, end.1, u) + ny * bow;
+                let kx = self.px_to_gx(px);
+                let kz = self.py_to_gz(py);
+                s_vx = (kx - self.target_x) / dt;
+                s_vz = (kz - self.target_z) / dt;
+                rax = kx;
+                raz = kz;
+            }
+        }
 
-        if self.pending_rest.is_some() && (moved || self.action.name != ClipId::Idle) {
+        if self.pending_rest.is_some() && (moved || self.action.name != ClipId::Idle || route_active) {
             self.pending_rest = None;
         }
         if let Some(rest_clip) = self.pending_rest {
@@ -2091,7 +2883,8 @@ impl CatController {
             }
         }
 
-        let calm_idle = self.action.name == ClipId::Idle
+        let calm_idle = !route_active
+            && self.action.name == ClipId::Idle
             && self.grab.is_none()
             && self.strike.is_none()
             && self.dash.is_none()
@@ -2160,6 +2953,44 @@ impl CatController {
         }
         self.target_x = rax;
         self.target_z = raz;
+
+        // Check off-screen retreat / return route completion right after root integration
+        if self.retreat_phase == RetreatPhase::Retreating {
+            if let Some(r) = self.retreat_route {
+                let rx_px = self.gx_to_px(self.root_x);
+                let ry_px = self.gz_to_py(self.root_z);
+                if is_root_past_edge(rx_px, ry_px, r.monitor, r.edge, self.scale)
+                    || r.t >= r.dur + 0.65
+                {
+                    self.retreat_route = None;
+                    self.retreat_phase = RetreatPhase::HiddenOffscreen;
+                }
+            }
+        } else if self.retreat_phase == RetreatPhase::Returning {
+            if let Some(ret) = self.return_route {
+                let s = (ret.t / ret.dur.max(0.01)).min(1.0);
+                let paw_dist = (self.gx_to_px(self.root_x + self.facts.reach * self.yaw.sin())
+                    - self.cur_x)
+                    .hypot(
+                        self.gz_to_py(self.root_z + self.facts.reach * self.yaw.cos())
+                            - self.cur_y,
+                    );
+                if s >= 1.0 || (paw_dist < 26.0 * self.scale && (s >= 0.35 || !ret.from_offscreen))
+                {
+                    self.return_route = None;
+                    self.retreat_phase = RetreatPhase::Active;
+                    self.quiet_t = 0.0;
+                    self.anchor_px = self.cur_x;
+                    self.anchor_py = self.cur_y;
+                    self.wake_slop = 0.0;
+                    self.hist.clear();
+                    self.shake.reset();
+                    if paw_dist > 140.0 * self.scale {
+                        self.start_dash();
+                    }
+                }
+            }
+        }
 
         let cy = self.yaw.cos();
         let sy = self.yaw.sin();
@@ -2532,7 +3363,8 @@ impl CatController {
         pose.spinner.phase = frac(self.facts.spin0 + self.spin_clock);
 
         // 2nd-order inertia follow-through & cursor gaze (`MA`)
-        self.apply_follow_through(&mut pose, dt, s_vx, s_vz, qx, qz);
+        let (look_gx, look_gz) = if route_active { (rax, raz) } else { (qx, qz) };
+        self.apply_follow_through(&mut pose, dt, s_vx, s_vz, look_gx, look_gz);
 
         // Turn & wake hop lift
         self.wake_hop = (self.wake_hop - dt / 0.3).max(0.0);

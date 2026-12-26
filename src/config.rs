@@ -112,7 +112,7 @@ impl AppConfig {
             let _ = fs::create_dir_all(parent);
         }
         let body = format!(
-            "# Cat Cursor v0.4 configuration\nscale={:.2}\ncoat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
+            "# Cat Cursor v0.5 configuration\nscale={:.2}\ncoat={}\ncursor_mode={}\nclick_ripple={}\nsound_enabled={}\npause_in_fullscreen={}\n",
             self.scale,
             self.coat.id(),
             self.cursor_mode.id(),

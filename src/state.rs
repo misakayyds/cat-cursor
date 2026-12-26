@@ -5,7 +5,10 @@ mod tests {
     use tiny_skia::{Pixmap, Transform};
 
     use crate::clips::{eval_clip, ClipId, ALL_CLIPS, DEFAULT_HEADING};
-    use crate::controller::{CatController, ControllerEvent, PawSide};
+    use crate::controller::{
+        CatController, ControllerEvent, PawSide, RetreatPhase, ScreenEdge, EDGE_ALL, EDGE_BOTTOM,
+        EDGE_LEFT, EDGE_RIGHT, EDGE_TOP,
+    };
     use crate::render::{render_tray_icon, CatRenderer, DrawOpts, ANCHOR_X, ANCHOR_Y};
     use crate::rig::{CoatKind, SolvedSkeleton};
     use crate::sound::{SfxId, SoundBank};
@@ -909,5 +912,423 @@ mod tests {
             "Frozen SpinFall -> Walk from tray menu must activate Walk: {:?}",
             &s3[..20]
         );
+    }
+
+    #[test]
+    fn fullscreen_random_route_retreats_variably_offscreen_and_returns_to_live_cursor() {
+        let mon = [0.0f32, 0.0, 1920.0, 1080.0];
+        let mut edges_seen = [false; 4];
+        let mut saw_curved_route = false;
+
+        // Run 24 seeded retreats from screen center: verify diverse random edges, curved paths,
+        // Run gait activation, finite poses, and clean transition to HiddenOffscreen.
+        for seed in 1u64..=24 {
+            let mut c = CatController::new(960.0, 540.0, 1.16);
+            c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+            c.seed_rng(seed * 7919 + 17);
+            let mut t = 0.0f64;
+            c.update(1.0 / 60.0, Some(t));
+            let start = c.root_screen();
+
+            c.start_retreat(mon, EDGE_ALL);
+            assert_eq!(c.retreat_phase(), RetreatPhase::Retreating);
+            assert_eq!(c.retreat_fade_alpha(), 1.0);
+            let edge = c.last_retreat_edge().expect("edge must be recorded");
+            match edge {
+                ScreenEdge::Left => edges_seen[0] = true,
+                ScreenEdge::Right => edges_seen[1] = true,
+                ScreenEdge::Top => edges_seen[2] = true,
+                ScreenEdge::Bottom => edges_seen[3] = true,
+            }
+
+            let mut path = Vec::new();
+            let mut saw_run = false;
+            for _ in 0..160 {
+                t += 16.666;
+                let out = c.update(1.0 / 60.0, Some(t));
+                assert!(out.x.is_finite() && out.y.is_finite());
+                path.push((out.x, out.y));
+                if out.state == ClipId::Run {
+                    saw_run = true;
+                }
+                if c.retreat_phase() == RetreatPhase::HiddenOffscreen {
+                    break;
+                }
+            }
+            assert_eq!(
+                c.retreat_phase(),
+                RetreatPhase::HiddenOffscreen,
+                "seed={seed} must finish retreating to HiddenOffscreen within ~2.6s"
+            );
+            assert!(saw_run, "seed={seed} should sprint (Run) while escaping off-screen");
+
+            // Check route actually curved off the straight chord (perpendicular deviation > 25px)
+            let end = *path.last().unwrap();
+            let dx = end.0 - start.0;
+            let dy = end.1 - start.1;
+            let len = dx.hypot(dy).max(1.0);
+            let max_dev = path
+                .iter()
+                .map(|&(px, py)| ((px - start.0) * dy - (py - start.1) * dx).abs() / len)
+                .fold(0.0f32, f32::max);
+            if max_dev > 35.0 {
+                saw_curved_route = true;
+            }
+        }
+        assert!(
+            edges_seen.iter().all(|&b| b),
+            "random retreat must utilize all 4 edges across seeds, got {edges_seen:?}"
+        );
+        assert!(
+            saw_curved_route,
+            "random escape routes must curve playfully instead of always taking straight lines"
+        );
+
+        // Return from HiddenOffscreen to a LIVE moving cursor
+        let mut c = CatController::new(960.0, 540.0, 1.16);
+        c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        c.seed_rng(42);
+        let mut t = 0.0f64;
+        c.start_retreat(mon, EDGE_ALL);
+        for _ in 0..160 {
+            t += 16.666;
+            c.update(1.0 / 60.0, Some(t));
+            if c.retreat_phase() == RetreatPhase::HiddenOffscreen {
+                break;
+            }
+        }
+        assert_eq!(c.retreat_phase(), RetreatPhase::HiddenOffscreen);
+
+        // Pointer recovers at (700, 420) and moves while cat is running back!
+        t += 1000.0;
+        let mut live_x = 700.0f32;
+        let mut live_y = 420.0f32;
+        c.start_return(mon, EDGE_ALL, live_x, live_y, t);
+        assert_eq!(c.retreat_phase(), RetreatPhase::Returning);
+        let spawn = c.root_screen();
+        assert!(
+            spawn.0 < mon[0] || spawn.0 > mon[2] || spawn.1 < mon[1] || spawn.1 > mon[3],
+            "returning cat must spawn seamlessly outside screen bounds, got {spawn:?}"
+        );
+
+        let mut saw_run_back = false;
+        for step in 0..120 {
+            t += 16.666;
+            if step < 45 {
+                live_x += 4.5;
+                live_y += 2.0;
+                c.pointer_move(live_x, live_y, Some(t));
+            }
+            let out = c.update(1.0 / 60.0, Some(t));
+            assert!(out.x.is_finite() && out.y.is_finite());
+            if matches!(out.state, ClipId::Run | ClipId::Walk) {
+                saw_run_back = true;
+            }
+            if c.retreat_phase() == RetreatPhase::Active {
+                break;
+            }
+        }
+        assert_eq!(c.retreat_phase(), RetreatPhase::Active);
+        assert!(saw_run_back, "cat must visibly run/walk back to cursor");
+
+        // Let cat settle a few frames beside live cursor
+        for _ in 0..25 {
+            t += 16.666;
+            c.update(1.0 / 60.0, Some(t));
+        }
+        let end = c.root_screen();
+        let dist = (end.0 - live_x).hypot(end.1 - live_y);
+        assert!(
+            dist < 85.0,
+            "returning cat must reach live moving cursor ({live_x:.1},{live_y:.1}), ended at {end:?} (dist={dist:.1})"
+        );
+    }
+
+    #[test]
+    fn retreat_mid_flight_reversals_all_start_states_and_multimonitor_edges() {
+        let mon1 = [0.0f32, 0.0, 1920.0, 1080.0];
+        let mon2 = [1920.0f32, 0.0, 3840.0, 1080.0];
+
+        // 1. Mid-escape reversal (Retreating -> Returning -> Active) without teleporting
+        let mut c = CatController::new(960.0, 540.0, 1.16);
+        c.set_bounds_rect(0.0, 0.0, 3840.0, 1080.0);
+        c.seed_rng(101);
+        let mut t = 0.0f64;
+        c.start_retreat(mon1, EDGE_LEFT | EDGE_TOP | EDGE_BOTTOM);
+        for _ in 0..18 {
+            t += 16.666;
+            c.update(1.0 / 60.0, Some(t));
+        }
+        assert_eq!(c.retreat_phase(), RetreatPhase::Retreating);
+        let pos_before_turn = c.root_screen();
+
+        t += 16.666;
+        c.start_return(mon1, EDGE_LEFT | EDGE_TOP | EDGE_BOTTOM, 960.0, 540.0, t);
+        assert_eq!(c.retreat_phase(), RetreatPhase::Returning);
+        let first_back = c.update(1.0 / 60.0, Some(t));
+        let jump = (first_back.x - pos_before_turn.0).hypot(first_back.y - pos_before_turn.1);
+        assert!(
+            jump < 40.0,
+            "mid-escape reversal must not teleport cat, jump={jump:.1}px"
+        );
+
+        // Mid-return reversal back into Retreating without teleporting
+        for _ in 0..6 {
+            t += 16.666;
+            c.update(1.0 / 60.0, Some(t));
+        }
+        let pos_before_re_escape = c.root_screen();
+        c.start_retreat(mon1, EDGE_LEFT | EDGE_TOP | EDGE_BOTTOM);
+        assert_eq!(c.retreat_phase(), RetreatPhase::Retreating);
+        let first_re_esc = c.update(1.0 / 60.0, Some(t + 16.666));
+        let jump2 = (first_re_esc.x - pos_before_re_escape.0)
+            .hypot(first_re_esc.y - pos_before_re_escape.1);
+        assert!(
+            jump2 < 40.0,
+            "mid-return reversal must not teleport cat, jump={jump2:.1}px"
+        );
+
+        // 2. Multi-monitor exterior-edge constraint: shared Right edge on Monitor 1 NEVER chosen
+        let ext_mon1 = EDGE_LEFT | EDGE_TOP | EDGE_BOTTOM;
+        for seed in 1u64..=30 {
+            let mut m = CatController::new(960.0, 540.0, 1.16);
+            m.seed_rng(seed * 313 + 9);
+            m.start_retreat(mon1, ext_mon1);
+            assert_ne!(
+                m.last_retreat_edge(),
+                Some(ScreenEdge::Right),
+                "cat must never exit across shared interior edge onto adjacent Monitor 2"
+            );
+        }
+
+        // Cross-monitor return: retreated on Monitor 1, cursor moved to Monitor 2 -> enters Monitor 2
+        let mut mc = CatController::new(960.0, 540.0, 1.16);
+        mc.set_bounds_rect(0.0, 0.0, 3840.0, 1080.0);
+        mc.seed_rng(55);
+        let mut tm = 0.0f64;
+        mc.start_retreat(mon1, ext_mon1);
+        for _ in 0..160 {
+            tm += 16.666;
+            mc.update(1.0 / 60.0, Some(tm));
+            if mc.retreat_phase() == RetreatPhase::HiddenOffscreen {
+                break;
+            }
+        }
+        assert_eq!(mc.retreat_phase(), RetreatPhase::HiddenOffscreen);
+        mc.start_return(mon2, EDGE_RIGHT | EDGE_TOP | EDGE_BOTTOM, 2600.0, 500.0, tm + 200.0);
+        assert_eq!(mc.retreat_phase(), RetreatPhase::Returning);
+        for _ in 0..120 {
+            tm += 16.666;
+            mc.update(1.0 / 60.0, Some(tm));
+            if mc.retreat_phase() == RetreatPhase::Active {
+                break;
+            }
+        }
+        assert_eq!(mc.retreat_phase(), RetreatPhase::Active);
+        assert!(mc.root_screen().0 > 2200.0, "cat must arrive on Monitor 2");
+
+        // 3. Surrounded center monitor (exterior_edges == 0) uses soft fade near boundary
+        let mut fc = CatController::new(960.0, 540.0, 1.16);
+        fc.seed_rng(7);
+        fc.start_retreat(mon1, 0);
+        let mut saw_fade = false;
+        let mut tf = 0.0f64;
+        for _ in 0..160 {
+            tf += 16.666;
+            fc.update(1.0 / 60.0, Some(tf));
+            let a = fc.retreat_fade_alpha();
+            if a > 0.05 && a < 0.95 {
+                saw_fade = true;
+            }
+            if fc.retreat_phase() == RetreatPhase::HiddenOffscreen {
+                break;
+            }
+        }
+        assert!(saw_fade, "forced shared-edge exit must fade smoothly");
+        assert_eq!(fc.retreat_phase(), RetreatPhase::HiddenOffscreen);
+
+        // 4. Retreating from every non-Idle clip (Sleep, Sit, SpinFall, Stretch, Roll, Purr360)
+        for clip in [
+            ClipId::Sleep,
+            ClipId::Sit,
+            ClipId::SpinFall,
+            ClipId::Stretch,
+            ClipId::Roll,
+            ClipId::Purr360,
+        ] {
+            let mut sc = CatController::new(960.0, 540.0, 1.16);
+            sc.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+            sc.seed_rng(999 + clip as u64);
+            let mut ts = 0.0f64;
+            sc.trigger(clip);
+            for _ in 0..15 {
+                ts += 16.666;
+                sc.update(1.0 / 60.0, Some(ts));
+            }
+            sc.start_retreat(mon1, EDGE_ALL);
+            for _ in 0..180 {
+                ts += 16.666;
+                let out = sc.update(1.0 / 60.0, Some(ts));
+                assert!(out.x.is_finite() && out.y.is_finite());
+                if sc.retreat_phase() == RetreatPhase::HiddenOffscreen {
+                    break;
+                }
+            }
+            assert_eq!(
+                sc.retreat_phase(),
+                RetreatPhase::HiddenOffscreen,
+                "retreat starting from {clip:?} must complete cleanly"
+            );
+        }
+    }
+
+    #[test]
+    fn retreat_edge_cases_scale_bounds_extreme_monitors_teleport_and_input_guards() {
+        let mon = [0.0f32, 0.0, 1920.0, 1080.0];
+
+        // 1. set_scale() mid-retreat must NOT teleport cat and must still clear monitor on scale-up
+        let mut c = CatController::new(960.0, 540.0, 1.0);
+        c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+        c.seed_rng(77);
+        let mut t = 0.0f64;
+        c.start_retreat(mon, EDGE_LEFT);
+        for _ in 0..12 {
+            t += 16.666;
+            c.update(1.0 / 60.0, Some(t));
+        }
+        assert_eq!(c.retreat_phase(), RetreatPhase::Retreating);
+        let pos_before = c.root_screen();
+        c.set_scale(2.2); // huge scale jump mid-retreat
+        let pos_after = c.root_screen();
+        let scale_jump = (pos_after.0 - pos_before.0).hypot(pos_after.1 - pos_before.1);
+        assert!(
+            scale_jump < 1.0,
+            "set_scale mid-retreat must preserve screen position, jumped {scale_jump:.1}px"
+        );
+        // Must still clear Left edge at new 2.2x scale (CLEAR_LEFT * 2.2 = 268.4px past ml)
+        for _ in 0..160 {
+            t += 16.666;
+            c.update(1.0 / 60.0, Some(t));
+            if c.retreat_phase() == RetreatPhase::HiddenOffscreen {
+                break;
+            }
+        }
+        assert_eq!(c.retreat_phase(), RetreatPhase::HiddenOffscreen);
+        assert!(
+            c.root_screen().0 <= -122.0 * 2.2 + 1.0,
+            "scaled-up retreat must clear full new-scale canvas margin, got x={:.1}",
+            c.root_screen().0
+        );
+
+        // 2. set_scale() & set_bounds_rect() mid-return + sudden 1500px cursor teleport mid-return
+        t += 500.0;
+        c.start_return(mon, EDGE_ALL, 300.0, 540.0, t);
+        assert_eq!(c.retreat_phase(), RetreatPhase::Returning);
+        for _ in 0..10 {
+            t += 16.666;
+            c.update(1.0 / 60.0, Some(t));
+        }
+        let ret_before = c.root_screen();
+        c.set_scale(1.16);
+        let ret_after = c.root_screen();
+        assert!(
+            (ret_after.0 - ret_before.0).hypot(ret_after.1 - ret_before.1) < 1.0,
+            "set_scale mid-return must not teleport cat"
+        );
+        // Bounds clamp mid-return must not inject dash or break return
+        c.set_bounds_rect(0.0, 0.0, 1920.0, 1080.0);
+
+        // Click / scroll / grab while Returning must be ignored (zero Hit events or Roll)
+        c.press(PawSide::Left, Some(300.0), Some(540.0), Some(t));
+        c.scroll(0.0, 240.0, Some(t));
+        assert!(!c.grab(2.0, 0.0, f64::INFINITY));
+
+        // Suddenly teleport cursor 1500px across screen while Returning -> no single-frame snap!
+        c.pointer_move(1800.0, 540.0, Some(t + 16.666));
+        let prev_xy = c.root_screen();
+        let next_out = c.update(1.0 / 60.0, Some(t + 16.666));
+        let step_dist = (next_out.x - prev_xy.0).hypot(next_out.y - prev_xy.1);
+        assert!(
+            step_dist < 120.0,
+            "sudden cursor teleport mid-return must not snap cat in 1 frame, moved {step_dist:.1}px"
+        );
+        let events = c.take_events();
+        assert!(
+            !events
+                .iter()
+                .any(|e| matches!(e, ControllerEvent::Hit { .. })),
+            "clicks during Returning must not emit paw Hit events"
+        );
+
+        // Finish return and settle at new cursor (1800, 540) without entering Roll
+        for _ in 0..140 {
+            t += 16.666;
+            let out = c.update(1.0 / 60.0, Some(t));
+            assert_ne!(
+                out.state,
+                ClipId::Roll,
+                "scroll ignored during Returning must not trigger Roll on arrival"
+            );
+        }
+        assert_eq!(c.retreat_phase(), RetreatPhase::Active);
+        let final_dist = (c.root_screen().0 - 1800.0).hypot(c.root_screen().1 - 540.0);
+        assert!(
+            final_dist < 90.0,
+            "cat must finish chasing teleported cursor to (1800,540), ended at {:?} (dist={final_dist:.1})",
+            c.root_screen()
+        );
+
+        // 3. Extreme scales (0.55x and 4.5x), small 800x600 monitor, negative monitor coords,
+        //    and starting right next to exit edge (no backward kink)
+        let configs = [
+            ([0.0f32, 0.0, 800.0, 600.0], 0.55f32, (400.0, 300.0), EDGE_ALL),
+            ([0.0, 0.0, 800.0, 600.0], 4.5, (400.0, 300.0), EDGE_BOTTOM),
+            ([-1920.0, -1080.0, 0.0, 0.0], 1.5, (-960.0, -540.0), EDGE_ALL),
+            ([0.0, 0.0, 1920.0, 1080.0], 1.16, (16.0, 540.0), EDGE_LEFT),
+        ];
+        for (idx, (mrect, sc, (sx, sy), mask)) in configs.into_iter().enumerate() {
+            let mut ec = CatController::new(sx, sy, sc);
+            ec.set_bounds_rect(mrect[0], mrect[1], mrect[2], mrect[3]);
+            ec.seed_rng(500 + idx as u64);
+            let mut te = 0.0f64;
+            ec.start_retreat(mrect, mask);
+            let mut max_x_seen = ec.root_screen().0;
+            for _ in 0..180 {
+                te += 16.666;
+                let out = ec.update(1.0 / 60.0, Some(te));
+                assert!(out.x.is_finite() && out.y.is_finite());
+                max_x_seen = max_x_seen.max(out.x);
+                if ec.retreat_phase() == RetreatPhase::HiddenOffscreen {
+                    break;
+                }
+            }
+            assert_eq!(
+                ec.retreat_phase(),
+                RetreatPhase::HiddenOffscreen,
+                "config #{idx} must finish retreating cleanly"
+            );
+            if idx == 3 {
+                // Starting at x=16 exiting Left must NOT pull backward deep into screen
+                assert!(
+                    max_x_seen < 65.0,
+                    "starting near Left edge must exit smoothly without kinking backward, max_x={max_x_seen:.1}"
+                );
+            }
+            // Return cleanly on the same monitor (including negative coords!)
+            ec.start_return(mrect, mask, sx, sy, te + 200.0);
+            for _ in 0..140 {
+                te += 16.666;
+                let out = ec.update(1.0 / 60.0, Some(te));
+                assert!(out.x.is_finite() && out.y.is_finite());
+                if ec.retreat_phase() == RetreatPhase::Active {
+                    break;
+                }
+            }
+            assert_eq!(
+                ec.retreat_phase(),
+                RetreatPhase::Active,
+                "config #{idx} must return cleanly to Active"
+            );
+        }
     }
 }

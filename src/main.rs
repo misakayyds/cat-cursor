@@ -9,6 +9,8 @@ mod controller;
 mod platform;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod pose;
+#[cfg_attr(not(windows), allow(dead_code))]
+mod presence;
 mod preview;
 #[cfg_attr(not(windows), allow(dead_code))]
 mod render;

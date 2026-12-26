@@ -2,20 +2,24 @@ use std::ffi::OsStr;
 use std::mem::{size_of, zeroed};
 use std::os::windows::ffi::OsStrExt;
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 use tiny_skia::{Color, Pixmap, Transform};
 use windows::core::PCWSTR;
 use windows::Win32::Foundation::{
-    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, SIZE, WPARAM,
+    COLORREF, HINSTANCE, HWND, LPARAM, LRESULT, POINT, RECT, SIZE, WPARAM,
+};
+use windows::Win32::Graphics::Dwm::{
+    DwmGetWindowAttribute, DWMWA_CLOAKED, DWMWA_EXTENDED_FRAME_BOUNDS,
 };
 use windows::Win32::Graphics::Gdi::{
     CreateBitmap, CreateCompatibleDC, CreateDIBSection, DeleteDC, DeleteObject,
-    EnumDisplaySettingsW, GetMonitorInfoW, MonitorFromPoint, SelectObject, AC_SRC_ALPHA,
-    AC_SRC_OVER, BI_RGB, BITMAPINFO, BITMAPINFOHEADER, BLENDFUNCTION, DEVMODEW, DIB_RGB_COLORS,
-    ENUM_CURRENT_SETTINGS, HBITMAP, HDC, HGDIOBJ, MONITORINFO, MONITOR_DEFAULTTONEAREST,
+    EnumDisplaySettingsW, GetBitmapBits, GetMonitorInfoW, GetObjectW, MonitorFromPoint,
+    MonitorFromWindow, SelectObject, AC_SRC_ALPHA, AC_SRC_OVER, BITMAP, BI_RGB, BITMAPINFO,
+    BITMAPINFOHEADER, BLENDFUNCTION, DEVMODEW, DIB_RGB_COLORS, ENUM_CURRENT_SETTINGS, HBITMAP,
+    HDC, HGDIOBJ, HMONITOR, MONITORINFO, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
 };
 use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
 use windows::Win32::Media::Audio::{
@@ -45,31 +49,40 @@ use windows::Win32::UI::Input::{
 };
 use windows::Win32::UI::Shell::{
     SHQueryUserNotificationState, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD,
-    NIM_DELETE, NOTIFYICONDATAW, QUNS_RUNNING_D3D_FULL_SCREEN,
+    NIM_DELETE, NOTIFYICONDATAW, QUNS_APP, QUNS_BUSY, QUNS_RUNNING_D3D_FULL_SCREEN,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CallNextHookEx, ChangeWindowMessageFilterEx, CopyIcon, CreateIconIndirect,
     CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyIcon, DestroyMenu, DestroyWindow,
-    DispatchMessageW, GetCursorInfo, GetCursorPos, GetSystemMetrics, IsWindow, LoadCursorW,
-    MsgWaitForMultipleObjectsEx, PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW,
-    RegisterWindowMessageW, SetForegroundWindow, SetSystemCursor, SetWindowPos, SetWindowsHookExW,
-    ShowWindow, SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx,
-    CURSORINFO, HC_ACTION, HCURSOR, HHOOK, HICON, HMENU, HWND_TOPMOST, ICONINFO, IDC_APPSTARTING,
-    IDC_WAIT, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING, MF_UNCHECKED, MSG, MSGFLT_ALLOW,
-    MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, OCR_HAND, OCR_NORMAL, PM_REMOVE, QS_ALLINPUT,
+    DispatchMessageW, GetClassNameW, GetClipCursor, GetCursorInfo, GetCursorPos, GetDesktopWindow,
+    GetForegroundWindow, GetIconInfo, GetShellWindow, GetSystemMetrics, GetWindowLongW,
+    GetWindowRect, IsIconic, IsWindow, IsWindowVisible, LoadCursorW, MsgWaitForMultipleObjectsEx,
+    PeekMessageW, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW,
+    SetForegroundWindow, SetSystemCursor, SetWindowPos, SetWindowsHookExW, ShowWindow,
+    SystemParametersInfoW, TrackPopupMenu, TranslateMessage, UnhookWindowsHookEx, CURSORINFO,
+    CURSOR_SHOWING, GWL_STYLE, HC_ACTION, HCURSOR, HHOOK, HICON, HMENU, HWND_TOPMOST, ICONINFO,
+    IDC_APPSTARTING, IDC_ARROW, IDC_HAND, IDC_WAIT, MF_CHECKED, MF_POPUP, MF_SEPARATOR, MF_STRING,
+    MF_UNCHECKED, MSG, MSGFLT_ALLOW, MSLLHOOKSTRUCT, MWMO_INPUTAVAILABLE, OCR_HAND, OCR_NORMAL, PM_REMOVE, QS_ALLINPUT,
     RI_MOUSE_HWHEEL, RI_MOUSE_LEFT_BUTTON_DOWN, RI_MOUSE_LEFT_BUTTON_UP,
     RI_MOUSE_MIDDLE_BUTTON_DOWN, RI_MOUSE_RIGHT_BUTTON_DOWN, RI_MOUSE_WHEEL, SM_CXVIRTUALSCREEN,
     SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SPIF_SENDCHANGE, SPI_SETCURSORS,
     SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SW_HIDE, SW_SHOWNOACTIVATE, TPM_BOTTOMALIGN,
     TPM_LEFTALIGN, TPM_RETURNCMD, ULW_ALPHA, UpdateLayeredWindow, WH_MOUSE_LL, WM_APP, WM_DESTROY,
     WM_ENDSESSION, WM_HOTKEY, WM_INPUT, WM_LBUTTONUP, WM_MOUSEHWHEEL, WM_MOUSEWHEEL, WM_NULL,
-    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_EX_LAYERED, WS_EX_NOACTIVATE,
-    WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP,
+    WM_QUERYENDSESSION, WM_QUIT, WM_RBUTTONUP, WNDCLASSW, WS_CAPTION, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TOPMOST, WS_EX_TRANSPARENT, WS_POPUP, WS_THICKFRAME,
 };
 
 use crate::clips::ClipId;
 use crate::config::{AppConfig, CursorMode};
-use crate::controller::{CatController, ControllerEvent, PawSide};
+use crate::controller::{
+    CatController, ControllerEvent, PawSide, RetreatPhase, EDGE_BOTTOM, EDGE_LEFT, EDGE_RIGHT,
+    EDGE_TOP,
+};
+use crate::presence::{
+    is_window_fullscreen, FullscreenCandidate, PresenceDecision, PresencePolicy, PresenceSnapshot,
+    ScreenRect,
+};
 use crate::render::{
     draw_away_dot_centered, draw_click_ripples, render_tray_icon, CatRenderer, ClickRipple,
     DrawOpts, ANCHOR_X, ANCHOR_Y, CANVAS_H, CANVAS_W,
@@ -126,7 +139,13 @@ static PENDING_TOGGLE_PAUSE: AtomicBool = AtomicBool::new(false);
 static PENDING_RECREATE_TRAY: AtomicBool = AtomicBool::new(false);
 static SHOULD_QUIT: AtomicBool = AtomicBool::new(false);
 static WM_TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+static RAW_MOUSE_TRAVEL: AtomicU32 = AtomicU32::new(0);
+static RAW_MOUSE_DX: AtomicI32 = AtomicI32::new(0);
+static RAW_MOUSE_DY: AtomicI32 = AtomicI32::new(0);
 static WHEEL_EPOCH: OnceLock<Instant> = OnceLock::new();
+
+/// `RAWMOUSE.usFlags` bit indicating absolute coordinates (RDP/touch/tablet) rather than relative deltas.
+const RAW_MOUSE_MOVE_ABSOLUTE: u16 = 0x0001;
 
 fn monotonic_ms() -> u64 {
     WHEEL_EPOCH.get_or_init(Instant::now).elapsed().as_millis() as u64
@@ -509,6 +528,10 @@ impl VolumeWatcher {
             res
         }
     }
+
+    fn sync_baseline(&mut self) {
+        let _ = self.poll_change();
+    }
 }
 
 struct WinApp {
@@ -525,13 +548,22 @@ struct WinApp {
     dot_cursor_template: Option<HICON>,
     hidden_cursor_template: Option<HICON>,
     volume: VolumeWatcher,
+    presence: PresencePolicy,
+    presence_decision: PresenceDecision,
+    cursor_cache: CursorTransparencyCache,
+    last_presence_poll_ms: f64,
+    last_quns_poll_ms: f64,
+    cached_d3d_exclusive: bool,
+    cached_quns_busy: bool,
+    poll_cursor_min: (f32, f32),
+    poll_cursor_max: (f32, f32),
+    poll_cursor_has_samples: bool,
     start_instant: Instant,
     sleep_since_ms: f64,
     frame_counter: u64,
     dpi_scale: f32,
     system_busy: bool,
     paused: bool,
-    hidden_by_fullscreen: bool,
     visible: bool,
     away_visible: bool,
     show_bones: bool,
@@ -580,14 +612,26 @@ impl WinApp {
             dot_cursor_template,
             hidden_cursor_template,
             volume: VolumeWatcher::new(),
+            presence: PresencePolicy::new(),
+            presence_decision: PresenceDecision {
+                should_be_away: false,
+                in_fullscreen: false,
+            },
+            cursor_cache: CursorTransparencyCache::default(),
+            last_presence_poll_ms: -1e9,
+            last_quns_poll_ms: -1e9,
+            cached_d3d_exclusive: false,
+            cached_quns_busy: false,
+            poll_cursor_min: (sx, sy),
+            poll_cursor_max: (sx, sy),
+            poll_cursor_has_samples: false,
             start_instant: Instant::now(),
             sleep_since_ms: -1e9,
             frame_counter: 0,
             dpi_scale,
             system_busy: false,
             paused: false,
-            hidden_by_fullscreen: false,
-            visible: true,
+            visible: false,
             away_visible: false,
             show_bones: false,
             last_mode_applied: CursorMode::Follow,
@@ -600,7 +644,6 @@ impl WinApp {
         };
 
         app.ensure_tray_icon();
-        app.sync_cursor_replacement();
         Ok(app)
     }
 
@@ -676,8 +719,14 @@ impl WinApp {
     }
 
     fn sync_cursor_replacement(&mut self) {
-        let active = !self.paused && !self.hidden_by_fullscreen;
-        let desired_mode = if active {
+        let phase = self.controller.retreat_phase();
+        // Keep the real system cursor intact while paused, retreating/off-screen, OR whenever
+        // the cat temporarily returns over a fullscreen video seek bar / in-game menu.
+        let replace_active = !self.paused
+            && !self.presence_decision.should_be_away
+            && !self.presence_decision.in_fullscreen
+            && matches!(phase, RetreatPhase::Active | RetreatPhase::Returning);
+        let desired_mode = if replace_active {
             self.config.cursor_mode
         } else {
             CursorMode::Follow
@@ -710,6 +759,27 @@ impl WinApp {
         }
     }
 
+    fn assert_topmost(&self) {
+        unsafe {
+            let _ = SetWindowPos(
+                self.hwnd,
+                HWND_TOPMOST,
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
+            );
+        }
+    }
+
+    fn stop_ambient_audio(&mut self) {
+        self.audio.stop_sfx(SfxId::Fall);
+        self.audio.set_loop(LoopId::Purr, false, 1.0, 0.1, 0.1);
+        self.audio.set_loop(LoopId::Roll, false, 1.0, 0.1, 0.1);
+        self.audio.set_loop(LoopId::Sleep, false, 1.0, 0.1, 0.1);
+    }
+
     fn set_away_visibility(&mut self, show: bool) {
         if self.away_visible == show {
             return;
@@ -739,12 +809,107 @@ impl WinApp {
                 self.dragging = false;
                 self.controller.drop_grab();
             }
-            self.audio.stop_sfx(SfxId::Fall);
-            self.audio.set_loop(LoopId::Purr, false, 1.0, 0.1, 0.1);
-            self.audio.set_loop(LoopId::Roll, false, 1.0, 0.1, 0.1);
-            self.audio.set_loop(LoopId::Sleep, false, 1.0, 0.1, 0.1);
+            self.stop_ambient_audio();
         }
         self.sync_cursor_replacement();
+    }
+
+    fn record_poll_cursor_sample(&mut self, cx: f32, cy: f32) {
+        if !self.poll_cursor_has_samples {
+            self.poll_cursor_min = (cx, cy);
+            self.poll_cursor_max = (cx, cy);
+            self.poll_cursor_has_samples = true;
+        } else {
+            self.poll_cursor_min.0 = self.poll_cursor_min.0.min(cx);
+            self.poll_cursor_min.1 = self.poll_cursor_min.1.min(cy);
+            self.poll_cursor_max.0 = self.poll_cursor_max.0.max(cx);
+            self.poll_cursor_max.1 = self.poll_cursor_max.1.max(cy);
+        }
+    }
+
+    fn poll_presence_and_drive_retreat(&mut self, cx: f32, cy: f32, now_ms: f64) {
+        if now_ms - self.last_presence_poll_ms < 60.0 {
+            return;
+        }
+        self.last_presence_poll_ms = now_ms;
+
+        if now_ms - self.last_quns_poll_ms >= 180.0 {
+            self.last_quns_poll_ms = now_ms;
+            let (d3d, busy) = query_user_notification_fullscreen();
+            self.cached_d3d_exclusive = d3d;
+            self.cached_quns_busy = busy;
+        }
+
+        let raw_travel = RAW_MOUSE_TRAVEL.swap(0, Ordering::Relaxed) as f32;
+        let raw_dx = RAW_MOUSE_DX.swap(0, Ordering::Relaxed) as f32;
+        let raw_dy = RAW_MOUSE_DY.swap(0, Ordering::Relaxed) as f32;
+        let poll_bounds = if self.poll_cursor_has_samples {
+            (
+                self.poll_cursor_min.0,
+                self.poll_cursor_min.1,
+                self.poll_cursor_max.0,
+                self.poll_cursor_max.1,
+            )
+        } else {
+            (cx, cy, cx, cy)
+        };
+        self.poll_cursor_has_samples = false;
+
+        let snap = sample_presence_snapshot(
+            self.config.pause_in_fullscreen,
+            self.hwnd,
+            self.away_hwnd,
+            (cx, cy),
+            poll_bounds,
+            raw_travel,
+            (raw_dx, raw_dy),
+            self.dpi_scale,
+            self.cached_d3d_exclusive,
+            self.cached_quns_busy,
+            &mut self.cursor_cache,
+        );
+        let prev_decision = self.presence_decision;
+        let decision = self.presence.update(snap, now_ms);
+        self.presence_decision = decision;
+
+        let phase = self.controller.retreat_phase();
+        if decision.should_be_away {
+            if matches!(phase, RetreatPhase::Active | RetreatPhase::Returning) {
+                let (cat_x, cat_y) = self.controller.root_screen_pos();
+                let (_, mon_rect, _) = query_monitor_info_at(cat_x as i32, cat_y as i32);
+                let exterior = query_exterior_edges(mon_rect);
+                self.left_down = false;
+                if self.dragging {
+                    self.dragging = false;
+                    self.controller.drop_grab();
+                }
+                self.set_away_visibility(false);
+                self.away_dot_alpha = 0.0;
+                self.stop_ambient_audio();
+                self.controller
+                    .start_retreat(mon_rect.to_f32_array(), exterior);
+                self.assert_topmost();
+                self.sync_cursor_replacement();
+            }
+        } else if matches!(phase, RetreatPhase::HiddenOffscreen | RetreatPhase::Retreating) {
+            let new_dpi = query_dpi_scale_at(cx as i32, cy as i32);
+            if (new_dpi - self.dpi_scale).abs() > 0.01 {
+                self.dpi_scale = new_dpi;
+                self.ensure_buffer_size();
+            }
+            let (vx, vy, vw, vh) = query_virtual_desktop_bounds();
+            self.controller.set_bounds_rect(vx, vy, vx + vw, vy + vh);
+            let (_, mon_rect, _) = query_monitor_info_at(cx as i32, cy as i32);
+            let exterior = query_exterior_edges(mon_rect);
+            self.controller
+                .start_return(mon_rect.to_f32_array(), exterior, cx, cy, now_ms);
+            if self.visible {
+                self.assert_topmost();
+            }
+            self.sync_cursor_replacement();
+        } else if prev_decision.in_fullscreen != decision.in_fullscreen {
+            self.sync_cursor_replacement();
+        }
     }
 
     fn process_queued_mouse_events(&mut self) {
@@ -757,7 +922,17 @@ impl WinApp {
             return;
         };
 
-        if self.paused || self.hidden_by_fullscreen {
+        if self.paused
+            || self.presence_decision.should_be_away
+            || self.controller.retreat_phase() != RetreatPhase::Active
+        {
+            if events.contains(&RawMouseEvent::LeftUp) {
+                self.left_down = false;
+                if self.dragging {
+                    self.dragging = false;
+                    self.controller.drop_grab();
+                }
+            }
             return;
         }
         let (cx, cy) = query_cursor_pos();
@@ -796,24 +971,35 @@ impl WinApp {
 
     fn on_tick(&mut self, dt: f32) {
         self.frame_counter = self.frame_counter.wrapping_add(1);
+        let (cx, cy) = query_cursor_pos();
+        let now_ms = self.now_ms();
+        self.record_poll_cursor_sample(cx, cy);
 
-        if self.frame_counter % 45 == 0 {
-            let fs = self.config.pause_in_fullscreen && is_fullscreen_app_active();
-            if fs != self.hidden_by_fullscreen {
-                self.hidden_by_fullscreen = fs;
+        if self.paused {
+            let _ = RAW_MOUSE_TRAVEL.swap(0, Ordering::Relaxed);
+            let _ = RAW_MOUSE_DX.swap(0, Ordering::Relaxed);
+            let _ = RAW_MOUSE_DY.swap(0, Ordering::Relaxed);
+            self.set_visibility(false);
+            if self.frame_counter % 10 == 0 {
+                self.volume.sync_baseline();
             }
-        }
-
-        let should_show = !self.paused && !self.hidden_by_fullscreen;
-        self.set_visibility(should_show);
-        if !should_show {
             return;
         }
 
-        let (cx, cy) = query_cursor_pos();
-        let now_ms = self.now_ms();
+        self.poll_presence_and_drive_retreat(cx, cy, now_ms);
 
-        if self.frame_counter % 20 == 0 {
+        let phase_before = self.controller.retreat_phase();
+        if phase_before == RetreatPhase::HiddenOffscreen {
+            self.set_visibility(false);
+            if self.frame_counter % 10 == 0 {
+                self.volume.sync_baseline();
+            }
+            return;
+        }
+
+        let is_active = phase_before == RetreatPhase::Active;
+
+        if self.frame_counter % 20 == 0 && phase_before != RetreatPhase::Retreating {
             let new_dpi = query_dpi_scale_at(cx as i32, cy as i32);
             if (new_dpi - self.dpi_scale).abs() > 0.01 {
                 self.dpi_scale = new_dpi;
@@ -825,35 +1011,42 @@ impl WinApp {
             self.controller.set_bounds_rect(vx, vy, vx + vw, vy + vh);
         }
 
-        if self.frame_counter % 8 == 0 {
-            let busy = is_system_cursor_busy();
-            if busy != self.system_busy {
-                self.system_busy = busy;
-                self.controller.set_loading(busy);
-            }
-        }
-
-        if self.frame_counter % 9 == 0 {
-            if let Some(loud) = self.volume.poll_change() {
-                self.controller.meow(loud);
-            }
-        }
-
-        // Guard against missed WM_INPUT LeftUp across UAC / elevated windows
-        if self.left_down && self.frame_counter % 10 == 0 {
-            let still_down = unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
-            if !still_down {
-                self.left_down = false;
-                if self.dragging {
-                    self.dragging = false;
-                    self.controller.drop_grab();
+        if is_active {
+            if self.frame_counter % 8 == 0 {
+                let busy = is_system_cursor_busy();
+                if busy != self.system_busy {
+                    self.system_busy = busy;
+                    self.controller.set_loading(busy);
                 }
             }
+
+            if self.frame_counter % 9 == 0 {
+                if let Some(loud) = self.volume.poll_change() {
+                    self.controller.meow(loud);
+                }
+            }
+
+            // Guard against missed WM_INPUT LeftUp across UAC / elevated windows
+            if self.left_down && self.frame_counter % 10 == 0 {
+                let still_down =
+                    unsafe { (GetAsyncKeyState(VK_LBUTTON.0 as i32) as u16 & 0x8000) != 0 };
+                if !still_down {
+                    self.left_down = false;
+                    if self.dragging {
+                        self.dragging = false;
+                        self.controller.drop_grab();
+                    }
+                }
+            }
+        } else if self.frame_counter % 10 == 0 {
+            // Keep volume baseline synced while running away/back so volume changes in movies
+            // or games never fire a spurious MEOW! the moment the cat returns.
+            self.volume.sync_baseline();
         }
 
         // Track pointer movement & Windows desktop drag -> stretch pose
         self.controller.pointer_move(cx, cy, Some(now_ms));
-        if self.left_down && !self.dragging {
+        if is_active && self.left_down && !self.dragging {
             let moved = (cx - self.drag_origin.0).hypot(cy - self.drag_origin.1);
             if moved > 10.0 * self.dpi_scale && self.controller.grab(2.0, 0.0, f64::INFINITY) {
                 self.dragging = true;
@@ -861,6 +1054,15 @@ impl WinApp {
         }
 
         let out = self.controller.update(dt, Some(now_ms));
+        let phase_after = self.controller.retreat_phase();
+        if phase_after == RetreatPhase::HiddenOffscreen {
+            self.set_visibility(false);
+            return;
+        }
+        if phase_before == RetreatPhase::Returning && phase_after == RetreatPhase::Active {
+            self.sync_cursor_replacement();
+        }
+
         let total_scale = self.total_scale();
         let voice_rate = self.config.coat.palette().voice_rate;
 
@@ -983,13 +1185,22 @@ impl WinApp {
         );
         self.buffer.blit_pixmap_to_dib();
 
+        let cat_alpha = (self.controller.retreat_fade_alpha() * 255.0)
+            .round()
+            .clamp(0.0, 255.0) as u8;
         let pt_dst = POINT { x: win_x, y: win_y };
         let pt_src = POINT { x: 0, y: 0 };
         let size = SIZE {
             cx: self.buffer.width as i32,
             cy: self.buffer.height as i32,
         };
-        let blend = BLENDFUNCTION {
+        let cat_blend = BLENDFUNCTION {
+            BlendOp: AC_SRC_OVER as u8,
+            BlendFlags: 0,
+            SourceConstantAlpha: cat_alpha,
+            AlphaFormat: AC_SRC_ALPHA as u8,
+        };
+        let away_blend = BLENDFUNCTION {
             BlendOp: AC_SRC_OVER as u8,
             BlendFlags: 0,
             SourceConstantAlpha: 255,
@@ -1005,25 +1216,36 @@ impl WinApp {
                 self.buffer.hdc,
                 Some(&pt_src),
                 COLORREF(0),
-                Some(&blend),
+                Some(&cat_blend),
                 ULW_ALPHA,
             );
+        }
 
-            if self.frame_counter % 120 == 0 {
-                let _ = SetWindowPos(
-                    self.hwnd,
-                    HWND_TOPMOST,
-                    0,
-                    0,
-                    0,
-                    0,
-                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE,
-                );
+        // Show only AFTER UpdateLayeredWindow positions the fresh frame (zero ghost flash on return)
+        if !self.visible {
+            self.set_visibility(true);
+            self.assert_topmost();
+        } else {
+            let topmost_period = if self.presence_decision.in_fullscreen
+                || matches!(
+                    phase_after,
+                    RetreatPhase::Retreating | RetreatPhase::Returning
+                )
+            {
+                15
+            } else {
+                120
+            };
+            if self.frame_counter.is_multiple_of(topmost_period) {
+                self.assert_topmost();
             }
         }
 
         // Dedicated cursor-anchored away-dot layered HWND (never clipped in HideCursor mode)
-        if self.config.cursor_mode == CursorMode::HideCursor {
+        let allow_away_dot = self.config.cursor_mode == CursorMode::HideCursor
+            && !self.presence_decision.in_fullscreen
+            && matches!(phase_after, RetreatPhase::Active | RetreatPhase::Returning);
+        if allow_away_dot {
             let thresh = (if matches!(out.state, ClipId::SpinFall | ClipId::Purr360) {
                 16.0
             } else {
@@ -1068,7 +1290,7 @@ impl WinApp {
                         self.away_buffer.hdc,
                         Some(&pt_src),
                         COLORREF(0),
-                        Some(&blend),
+                        Some(&away_blend),
                         ULW_ALPHA,
                     );
                     if self.frame_counter % 120 == 0 {
@@ -1216,7 +1438,7 @@ impl WinApp {
             append_check(
                 menu,
                 CMD_TOGGLE_FULLSCREEN,
-                "全屏游戏自动隐藏",
+                "全屏/隐藏指针时自动跑出",
                 self.config.pause_in_fullscreen,
             );
             append_check(
@@ -1302,6 +1524,16 @@ impl WinApp {
         }
         let now_ms = self.now_ms();
         self.controller.sync_cursor_silent(cx, cy, now_ms);
+        let _ = RAW_MOUSE_TRAVEL.swap(0, Ordering::Relaxed);
+        let _ = RAW_MOUSE_DX.swap(0, Ordering::Relaxed);
+        let _ = RAW_MOUSE_DY.swap(0, Ordering::Relaxed);
+        self.poll_cursor_has_samples = false;
+        self.presence.reset();
+        self.presence_decision = PresenceDecision {
+            should_be_away: false,
+            in_fullscreen: false,
+        };
+        self.last_presence_poll_ms = now_ms;
 
         if let Some(cmd) = chosen_cmd {
             self.handle_menu_command(cmd);
@@ -1349,6 +1581,15 @@ impl WinApp {
             CMD_TOGGLE_FULLSCREEN => {
                 self.config.pause_in_fullscreen = !self.config.pause_in_fullscreen;
                 self.config.save();
+                self.presence.reset();
+                self.presence_decision = PresenceDecision {
+                    should_be_away: false,
+                    in_fullscreen: false,
+                };
+                self.last_presence_poll_ms = -1e9;
+                if !self.config.pause_in_fullscreen {
+                    self.controller.cancel_retreat_immediate();
+                }
             }
             CMD_TOGGLE_BONES => {
                 self.show_bones = !self.show_bones;
@@ -1370,13 +1611,27 @@ impl WinApp {
             CMD_ACT_SLEEP => { self.paused = false; self.controller.trigger(ClipId::LieDown); }
             CMD_ACT_WAKE => { self.paused = false; self.controller.trigger(ClipId::Wake); }
             CMD_TOGGLE_PAUSE => {
-                self.paused = !self.paused;
-                self.set_visibility(!self.paused && !self.hidden_by_fullscreen);
+                self.toggle_pause();
             }
             CMD_QUIT => {
                 SHOULD_QUIT.store(true, Ordering::SeqCst);
             }
             _ => {}
+        }
+    }
+
+    fn toggle_pause(&mut self) {
+        self.paused = !self.paused;
+        if self.paused {
+            self.set_visibility(false);
+        } else {
+            // Re-poll presence immediately on the next tick and show only after UpdateLayeredWindow
+            // renders the fresh frame so unpausing never flashes a stale position or cursor in fullscreen.
+            self.last_presence_poll_ms = -1e9;
+            self.poll_cursor_has_samples = false;
+            let _ = RAW_MOUSE_TRAVEL.swap(0, Ordering::Relaxed);
+            let _ = RAW_MOUSE_DX.swap(0, Ordering::Relaxed);
+            let _ = RAW_MOUSE_DY.swap(0, Ordering::Relaxed);
         }
     }
 
@@ -1507,7 +1762,6 @@ pub fn run(config: AppConfig) -> Result<(), String> {
 
         let _ = RegisterHotKey(hwnd, HOTKEY_PAUSE, MOD_CONTROL | MOD_ALT, b'P' as u32);
         let _mouse_hook = MouseHookGuard::install(hinstance);
-        let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
 
         let target_fps = query_display_refresh_hz().clamp(60, 120);
         let active_frame_dur = Duration::from_secs_f64(1.0 / target_fps as f64);
@@ -1537,8 +1791,7 @@ pub fn run(config: AppConfig) -> Result<(), String> {
             app.poll_tray_retry();
 
             if PENDING_TOGGLE_PAUSE.swap(false, Ordering::SeqCst) {
-                app.paused = !app.paused;
-                app.set_visibility(!app.paused && !app.hidden_by_fullscreen);
+                app.toggle_pause();
             }
 
             if PENDING_TRAY_MENU.swap(false, Ordering::SeqCst) {
@@ -1558,9 +1811,10 @@ pub fn run(config: AppConfig) -> Result<(), String> {
                 last_tick = now;
                 app.on_tick(dt);
 
+                let phase = app.controller.retreat_phase();
                 let frame_dur = if app.paused
-                    || app.hidden_by_fullscreen
-                    || app.controller.state() == ClipId::Sleep
+                    || phase == RetreatPhase::HiddenOffscreen
+                    || (phase == RetreatPhase::Active && app.controller.state() == ClipId::Sleep)
                 {
                     sleep_frame_dur
                 } else {
@@ -1653,6 +1907,16 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             );
             if got != u32::MAX && raw.header.dwType == RIM_TYPEMOUSE.0 {
                 let mouse = raw.data.mouse;
+                if (mouse.usFlags.0 & RAW_MOUSE_MOVE_ABSOLUTE) == 0 {
+                    let dx = mouse.lLastX.clamp(-512, 512);
+                    let dy = mouse.lLastY.clamp(-512, 512);
+                    let travel = dx.unsigned_abs() + dy.unsigned_abs();
+                    if travel > 0 {
+                        RAW_MOUSE_TRAVEL.fetch_add(travel, Ordering::Relaxed);
+                        RAW_MOUSE_DX.fetch_add(dx, Ordering::Relaxed);
+                        RAW_MOUSE_DY.fetch_add(dy, Ordering::Relaxed);
+                    }
+                }
                 let flags = mouse.Anonymous.Anonymous.usButtonFlags as u32;
                 if let Ok(mut q) = MOUSE_QUEUE.lock() {
                     if (flags & RI_MOUSE_LEFT_BUTTON_DOWN) != 0 && q.events.len() < 64 {
@@ -1773,7 +2037,7 @@ fn make_tray_nid(hwnd: HWND, icon: HICON) -> NOTIFYICONDATAW {
         hIcon: icon,
         ..unsafe { zeroed() }
     };
-    let tip = to_wide("Cat Cursor v0.4 - 左键/右键点击设置");
+    let tip = to_wide("Cat Cursor v0.5 - 左键/右键点击设置");
     let copy_len = tip.len().min(nid.szTip.len());
     nid.szTip[..copy_len].copy_from_slice(&tip[..copy_len]);
     nid
@@ -1827,7 +2091,7 @@ fn away_buffer_dim(dpi_scale: f32) -> u32 {
     (raw + 1) & !1 // even dimension for clean center alignment
 }
 
-fn query_monitor_rect_at(x: i32, y: i32) -> (f32, f32, f32, f32) {
+fn query_monitor_info_at(x: i32, y: i32) -> (HMONITOR, ScreenRect, ScreenRect) {
     unsafe {
         let hmon = MonitorFromPoint(POINT { x, y }, MONITOR_DEFAULTTONEAREST);
         let mut mi = MONITORINFO {
@@ -1835,16 +2099,483 @@ fn query_monitor_rect_at(x: i32, y: i32) -> (f32, f32, f32, f32) {
             ..zeroed()
         };
         if GetMonitorInfoW(hmon, &mut mi).as_bool() {
-            return (
-                mi.rcMonitor.left as f32,
-                mi.rcMonitor.top as f32,
-                mi.rcMonitor.right as f32,
-                mi.rcMonitor.bottom as f32,
+            let mon = ScreenRect::new(
+                mi.rcMonitor.left,
+                mi.rcMonitor.top,
+                mi.rcMonitor.right,
+                mi.rcMonitor.bottom,
             );
+            let work = ScreenRect::new(
+                mi.rcWork.left,
+                mi.rcWork.top,
+                mi.rcWork.right,
+                mi.rcWork.bottom,
+            );
+            return (hmon, mon, work);
         }
     }
     let (vx, vy, vw, vh) = query_virtual_desktop_bounds();
-    (vx, vy, vx + vw, vy + vh)
+    let r = ScreenRect::new(vx as i32, vy as i32, (vx + vw) as i32, (vy + vh) as i32);
+    (HMONITOR::default(), r, r)
+}
+
+fn query_monitor_rect_at(x: i32, y: i32) -> (f32, f32, f32, f32) {
+    let (_, mon, _) = query_monitor_info_at(x, y);
+    (
+        mon.left as f32,
+        mon.top as f32,
+        mon.right as f32,
+        mon.bottom as f32,
+    )
+}
+
+/// Returns a bitmask of `EDGE_*` sides of `mon` that face physical space (no adjacent monitor).
+/// Probes 3 points (20%, 50%, 80%) along each side so mismatched-resolution multi-monitor layouts
+/// (e.g. 4K primary + 1080p top/bottom-aligned secondary) accurately detect shared edges.
+fn query_exterior_edges(mon: ScreenRect) -> u8 {
+    let w = mon.width();
+    let h = mon.height();
+    let xs = [mon.left + w / 5, mon.left + w / 2, mon.left + (w * 4) / 5];
+    let ys = [mon.top + h / 5, mon.top + h / 2, mon.top + (h * 4) / 5];
+    let edge_probes = [
+        (
+            EDGE_LEFT,
+            [
+                POINT { x: mon.left - 16, y: ys[0] },
+                POINT { x: mon.left - 16, y: ys[1] },
+                POINT { x: mon.left - 16, y: ys[2] },
+            ],
+        ),
+        (
+            EDGE_RIGHT,
+            [
+                POINT { x: mon.right + 16, y: ys[0] },
+                POINT { x: mon.right + 16, y: ys[1] },
+                POINT { x: mon.right + 16, y: ys[2] },
+            ],
+        ),
+        (
+            EDGE_TOP,
+            [
+                POINT { x: xs[0], y: mon.top - 16 },
+                POINT { x: xs[1], y: mon.top - 16 },
+                POINT { x: xs[2], y: mon.top - 16 },
+            ],
+        ),
+        (
+            EDGE_BOTTOM,
+            [
+                POINT { x: xs[0], y: mon.bottom + 16 },
+                POINT { x: xs[1], y: mon.bottom + 16 },
+                POINT { x: xs[2], y: mon.bottom + 16 },
+            ],
+        ),
+    ];
+    let mut mask = 0u8;
+    unsafe {
+        for (bit, pts) in edge_probes {
+            if pts
+                .iter()
+                .all(|&pt| MonitorFromPoint(pt, MONITOR_DEFAULTTONULL).is_invalid())
+            {
+                mask |= bit;
+            }
+        }
+    }
+    mask
+}
+
+struct GdiObjGuard(HGDIOBJ);
+impl Drop for GdiObjGuard {
+    fn drop(&mut self) {
+        if !self.0.is_invalid() {
+            unsafe {
+                let _ = DeleteObject(self.0);
+            }
+        }
+    }
+}
+
+#[derive(Default)]
+struct CursorTransparencyCache {
+    last_handle: usize,
+    last_replaced: bool,
+    last_transparent: bool,
+}
+
+impl CursorTransparencyCache {
+    fn is_transparent(&mut self, hcur: HCURSOR) -> bool {
+        if hcur.is_invalid() {
+            return false;
+        }
+        let replaced = CURSOR_REPLACED.load(Ordering::Relaxed);
+        let key = hcur.0 as usize;
+        if key == self.last_handle && replaced == self.last_replaced {
+            return self.last_transparent;
+        }
+        let transparent = if replaced && is_replaced_system_cursor(hcur) {
+            // Never mistake our own CursorMode::HideCursor OCR_NORMAL/OCR_HAND for a game's cursor
+            false
+        } else {
+            is_cursor_handle_transparent(hcur)
+        };
+        self.last_handle = key;
+        self.last_replaced = replaced;
+        self.last_transparent = transparent;
+        transparent
+    }
+}
+
+fn is_replaced_system_cursor(hcur: HCURSOR) -> bool {
+    unsafe {
+        let arrow = LoadCursorW(None, IDC_ARROW).unwrap_or_default();
+        let hand = LoadCursorW(None, IDC_HAND).unwrap_or_default();
+        (!arrow.is_invalid() && hcur == arrow) || (!hand.is_invalid() && hcur == hand)
+    }
+}
+
+fn mask_rows_all(bytes: &[u8], stride: usize, width: usize, y0: usize, y1: usize, ones: bool) -> bool {
+    let full_bytes = width / 8;
+    let rem_bits = width % 8;
+    let want = if ones { 0xFFu8 } else { 0x00u8 };
+    let tail_mask = if rem_bits > 0 {
+        0xFFu8 << (8 - rem_bits)
+    } else {
+        0
+    };
+    for y in y0..y1 {
+        let row_off = y * stride;
+        if row_off + full_bytes + usize::from(rem_bits > 0) > bytes.len() {
+            return false;
+        }
+        if bytes[row_off..row_off + full_bytes]
+            .iter()
+            .any(|&b| b != want)
+        {
+            return false;
+        }
+        if rem_bits > 0 {
+            let b = bytes[row_off + full_bytes] & tail_mask;
+            if b != (want & tail_mask) {
+                return false;
+            }
+        }
+    }
+    true
+}
+
+/// Returns `true` iff `hcur` is an all-transparent custom cursor (32-bit BGRA all-zero with
+/// all-1 AND mask, or 1-bit monochrome all-1 AND + all-0 XOR), used by engines such as Unity,
+/// Unreal, Roblox, SDL2, and Electron instead of `ShowCursor(FALSE)` / `SetCursor(NULL)`.
+fn is_cursor_handle_transparent(hcur: HCURSOR) -> bool {
+    if hcur.is_invalid() {
+        return false;
+    }
+    unsafe {
+        let mut ii = ICONINFO::default();
+        if GetIconInfo(HICON(hcur.0), &mut ii).is_err() {
+            return false;
+        }
+        let _mask_guard = GdiObjGuard(HGDIOBJ(ii.hbmMask.0));
+        let _color_guard = GdiObjGuard(HGDIOBJ(ii.hbmColor.0));
+
+        if ii.hbmMask.is_invalid() {
+            return false;
+        }
+        let mut bm_mask: BITMAP = zeroed();
+        if GetObjectW(
+            HGDIOBJ(ii.hbmMask.0),
+            size_of::<BITMAP>() as i32,
+            Some(&mut bm_mask as *mut _ as *mut _),
+        ) == 0
+        {
+            return false;
+        }
+        let mw = bm_mask.bmWidth;
+        let mh = bm_mask.bmHeight;
+        let mstride = bm_mask.bmWidthBytes;
+        if mw <= 0 || mw > 256 || mh <= 0 || mh > 512 || mstride <= 0 {
+            return false;
+        }
+        let mut mask_bytes = vec![0u8; (mstride as usize) * (mh as usize)];
+        if GetBitmapBits(
+            ii.hbmMask,
+            mask_bytes.len() as i32,
+            mask_bytes.as_mut_ptr() as *mut _,
+        ) <= 0
+        {
+            return false;
+        }
+
+        if ii.hbmColor.is_invalid() {
+            // 1-bit monochrome cursor: top half is AND mask (must be all 1s), bottom half is XOR (all 0s)
+            if mh < 2 || mh % 2 != 0 {
+                return false;
+            }
+            let half = (mh / 2) as usize;
+            return mask_rows_all(&mask_bytes, mstride as usize, mw as usize, 0, half, true)
+                && mask_rows_all(
+                    &mask_bytes,
+                    mstride as usize,
+                    mw as usize,
+                    half,
+                    mh as usize,
+                    false,
+                );
+        }
+
+        // Color cursor: AND mask must be all 1s AND all color pixels (including alpha) must be 0
+        if !mask_rows_all(
+            &mask_bytes,
+            mstride as usize,
+            mw as usize,
+            0,
+            mh as usize,
+            true,
+        ) {
+            return false;
+        }
+
+        let mut bm_col: BITMAP = zeroed();
+        if GetObjectW(
+            HGDIOBJ(ii.hbmColor.0),
+            size_of::<BITMAP>() as i32,
+            Some(&mut bm_col as *mut _ as *mut _),
+        ) == 0
+        {
+            return false;
+        }
+        let cw = bm_col.bmWidth;
+        let ch = bm_col.bmHeight;
+        let cstride = bm_col.bmWidthBytes;
+        if cw <= 0 || cw > 256 || ch <= 0 || ch > 256 || cstride <= 0 {
+            return false;
+        }
+        let mut col_bytes = vec![0u8; (cstride as usize) * (ch as usize)];
+        if GetBitmapBits(
+            ii.hbmColor,
+            col_bytes.len() as i32,
+            col_bytes.as_mut_ptr() as *mut _,
+        ) <= 0
+        {
+            return false;
+        }
+
+        if bm_col.bmBitsPixel == 32 {
+            let row_bytes = (cw as usize) * 4;
+            for y in 0..(ch as usize) {
+                let off = y * (cstride as usize);
+                if off + row_bytes > col_bytes.len() {
+                    return false;
+                }
+                if col_bytes[off..off + row_bytes].iter().any(|&b| b != 0) {
+                    return false;
+                }
+            }
+            true
+        } else {
+            col_bytes.iter().all(|&b| b == 0)
+        }
+    }
+}
+
+fn query_window_class_name(hwnd: HWND) -> String {
+    let mut buf = [0u16; 128];
+    let len = unsafe { GetClassNameW(hwnd, &mut buf) };
+    if len <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..len as usize])
+}
+
+fn is_shell_or_self_window(hwnd: HWND, own_hwnd: HWND, own_away_hwnd: HWND, cls: &str) -> bool {
+    if hwnd.is_invalid() || hwnd == own_hwnd || hwnd == own_away_hwnd {
+        return true;
+    }
+    unsafe {
+        if hwnd == GetDesktopWindow() || hwnd == GetShellWindow() {
+            return true;
+        }
+    }
+    matches!(
+        cls,
+        "Progman"
+            | "WorkerW"
+            | "Shell_TrayWnd"
+            | "Shell_SecondaryTrayWnd"
+            | "CatCursorOverlayClass"
+            | "CatCursorAwayDotClass"
+    )
+}
+
+fn query_window_visible_rect(hwnd: HWND) -> Option<ScreenRect> {
+    unsafe {
+        let mut r = RECT::default();
+        if DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS,
+            &mut r as *mut _ as *mut _,
+            size_of::<RECT>() as u32,
+        )
+        .is_ok()
+            && r.right > r.left
+            && r.bottom > r.top
+        {
+            return Some(ScreenRect::new(r.left, r.top, r.right, r.bottom));
+        }
+        if GetWindowRect(hwnd, &mut r).is_ok() && r.right > r.left && r.bottom > r.top {
+            return Some(ScreenRect::new(r.left, r.top, r.right, r.bottom));
+        }
+    }
+    None
+}
+
+fn query_user_notification_fullscreen() -> (bool, bool) {
+    unsafe {
+        if let Ok(state) = SHQueryUserNotificationState() {
+            let d3d = state == QUNS_RUNNING_D3D_FULL_SCREEN;
+            let busy = d3d || state == QUNS_BUSY || state == QUNS_APP;
+            return (d3d, busy);
+        }
+    }
+    (false, false)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn sample_presence_snapshot(
+    enabled: bool,
+    own_hwnd: HWND,
+    own_away_hwnd: HWND,
+    cursor_pos: (f32, f32),
+    poll_cursor_bounds: (f32, f32, f32, f32),
+    raw_mouse_travel: f32,
+    raw_mouse_delta: (f32, f32),
+    dpi_scale: f32,
+    d3d_exclusive: bool,
+    quns_busy: bool,
+    cursor_cache: &mut CursorTransparencyCache,
+) -> PresenceSnapshot {
+    let (cur_hmon, cur_mon, _) = query_monitor_info_at(cursor_pos.0 as i32, cursor_pos.1 as i32);
+
+    let (cursor_hidden, cursor_clipped_tiny, clip_rect_opt) = unsafe {
+        let mut ci = CURSORINFO {
+            cbSize: size_of::<CURSORINFO>() as u32,
+            ..zeroed()
+        };
+        let hidden = if GetCursorInfo(&mut ci).is_ok() {
+            (ci.flags.0 & CURSOR_SHOWING.0) == 0
+                || ci.hCursor.is_invalid()
+                || cursor_cache.is_transparent(ci.hCursor)
+        } else {
+            false
+        };
+        let mut clip = RECT::default();
+        let (clipped_tiny, clip_opt) = if GetClipCursor(&mut clip).is_ok() {
+            let cw = clip.right.saturating_sub(clip.left);
+            let ch = clip.bottom.saturating_sub(clip.top);
+            let tiny = cw > 0 && ch > 0 && cw <= 64 && ch <= 64;
+            (
+                tiny,
+                (cw > 0 && ch > 0)
+                    .then_some(ScreenRect::new(clip.left, clip.top, clip.right, clip.bottom)),
+            )
+        } else {
+            (false, None)
+        };
+        (hidden, clipped_tiny, clip_opt)
+    };
+
+    let (fg_hwnd_id, fg_rect, fg_mon_rect, fullscreen_window) = unsafe {
+        let fg = GetForegroundWindow();
+        if fg.is_invalid() {
+            (0isize, cur_mon, cur_mon, false)
+        } else {
+            let cls = query_window_class_name(fg);
+            let shell_or_self = is_shell_or_self_window(fg, own_hwnd, own_away_hwnd, &cls);
+            let mut cloaked = 0u32;
+            let _ = DwmGetWindowAttribute(
+                fg,
+                DWMWA_CLOAKED,
+                &mut cloaked as *mut _ as *mut _,
+                size_of::<u32>() as u32,
+            );
+            let visible_uncloaked =
+                IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool() && cloaked == 0;
+            let win_rect = query_window_visible_rect(fg).unwrap_or_default();
+            let fg_hmon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            let mut mi = MONITORINFO {
+                cbSize: size_of::<MONITORINFO>() as u32,
+                ..zeroed()
+            };
+            let (fg_mon, fg_work) = if GetMonitorInfoW(fg_hmon, &mut mi).as_bool() {
+                (
+                    ScreenRect::new(
+                        mi.rcMonitor.left,
+                        mi.rcMonitor.top,
+                        mi.rcMonitor.right,
+                        mi.rcMonitor.bottom,
+                    ),
+                    ScreenRect::new(
+                        mi.rcWork.left,
+                        mi.rcWork.top,
+                        mi.rcWork.right,
+                        mi.rcWork.bottom,
+                    ),
+                )
+            } else {
+                (cur_mon, cur_mon)
+            };
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            let has_caption_or_thickframe =
+                (style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0;
+            let is_uwp_frame = cls == "ApplicationFrameWindow";
+            let cursor_on_same_monitor =
+                fg_hmon == cur_hmon || cur_hmon.is_invalid() || fg_hmon.is_invalid();
+
+            let fs = is_window_fullscreen(&FullscreenCandidate {
+                win_rect,
+                monitor_rect: fg_mon,
+                work_rect: fg_work,
+                has_caption_or_thickframe,
+                is_uwp_frame,
+                is_shell_or_self: shell_or_self,
+                is_visible_uncloaked: visible_uncloaked,
+                cursor_on_same_monitor,
+                quns_busy,
+            });
+            (fg.0 as isize, win_rect, fg_mon, fs)
+        }
+    };
+
+    let cursor_clipped_to_fg = clip_rect_opt.is_some_and(|clip| {
+        let smaller_than_mon =
+            clip.width() < fg_mon_rect.width().saturating_sub(4)
+                || clip.height() < fg_mon_rect.height().saturating_sub(4);
+        let fits_fg = fg_rect.width() > 0
+            && fg_rect.height() > 0
+            && clip.left >= fg_rect.left.saturating_sub(8)
+            && clip.top >= fg_rect.top.saturating_sub(8)
+            && clip.right <= fg_rect.right.saturating_add(8)
+            && clip.bottom <= fg_rect.bottom.saturating_add(8);
+        smaller_than_mon && fits_fg
+    });
+
+    PresenceSnapshot {
+        enabled,
+        d3d_exclusive,
+        fullscreen_window,
+        fg_hwnd: fg_hwnd_id,
+        fg_rect,
+        monitor_rect: cur_mon,
+        cursor_hidden,
+        cursor_clipped_tiny,
+        cursor_clipped_to_fg,
+        cursor_pos,
+        poll_cursor_bounds,
+        raw_mouse_travel,
+        raw_mouse_delta,
+        dpi_scale,
+    }
 }
 
 fn is_system_cursor_busy() -> bool {
@@ -1858,18 +2589,6 @@ fn is_system_cursor_busy() -> bool {
             let h_appstarting = LoadCursorW(None, IDC_APPSTARTING).unwrap_or_default();
             return (!h_wait.is_invalid() && ci.hCursor == h_wait)
                 || (!h_appstarting.is_invalid() && ci.hCursor == h_appstarting);
-        }
-    }
-    false
-}
-
-fn is_fullscreen_app_active() -> bool {
-    unsafe {
-        if let Ok(state) = SHQueryUserNotificationState() {
-            // Only hide for true Direct3D fullscreen games (`QUNS_RUNNING_D3D_FULL_SCREEN`);
-            // `QUNS_BUSY` fires spuriously on normal desktops (virtual displays, Focus Assist,
-            // maximized borderless apps) and would make the cat disappear.
-            return state == QUNS_RUNNING_D3D_FULL_SCREEN;
         }
     }
     false
@@ -2173,6 +2892,190 @@ mod win_tests {
             let _ = DestroyWindow(test_hwnd);
             assert!(!saw_raw, "drain_pending_raw_input must remove queued WM_INPUT");
             assert!(saw_keep, "drain_pending_raw_input must preserve non-WM_INPUT messages");
+        }
+
+        // 9. Live fullscreen / presence / exterior-edge / DWM bounds Win32 queries
+        let (_, mon, work) = query_monitor_info_at(vx as i32 + 10, vy as i32 + 10);
+        assert!(mon.width() >= 640 && mon.height() >= 480);
+        assert!(work.width() > 0 && work.height() > 0);
+        let ext = query_exterior_edges(mon);
+        assert!(
+            ext != 0,
+            "primary monitor must have at least one exterior physical screen edge"
+        );
+        unsafe {
+            assert!(is_shell_or_self_window(
+                GetDesktopWindow(),
+                HWND::default(),
+                HWND::default(),
+                ""
+            ));
+            let shell = GetShellWindow();
+            if !shell.is_invalid() {
+                assert!(is_shell_or_self_window(
+                    shell,
+                    HWND::default(),
+                    HWND::default(),
+                    ""
+                ));
+            }
+            assert!(is_shell_or_self_window(
+                HWND(std::ptr::dangling_mut()),
+                HWND::default(),
+                HWND::default(),
+                "Progman"
+            ));
+            assert!(is_shell_or_self_window(
+                HWND(std::ptr::dangling_mut()),
+                HWND::default(),
+                HWND::default(),
+                "WorkerW"
+            ));
+        }
+        let (d3d, busy) = query_user_notification_fullscreen();
+        let mut cursor_cache = CursorTransparencyCache::default();
+        let snap = sample_presence_snapshot(
+            true,
+            HWND::default(),
+            HWND::default(),
+            (mon.left as f32 + 100.0, mon.top as f32 + 100.0),
+            (
+                mon.left as f32 + 100.0,
+                mon.top as f32 + 100.0,
+                mon.left as f32 + 100.0,
+                mon.top as f32 + 100.0,
+            ),
+            0.0,
+            (0.0, 0.0),
+            dpi,
+            d3d,
+            busy,
+            &mut cursor_cache,
+        );
+        assert!(snap.monitor_rect.width() >= 640 && snap.monitor_rect.height() >= 480);
+
+        // 10. Live custom transparent HCURSOR detection (32-bit, visible, monochrome, legacy solid-black)
+        unsafe {
+            let hid = create_hidden_cursor().expect("create_hidden_cursor failed");
+            assert!(
+                is_cursor_handle_transparent(HCURSOR(hid.0)),
+                "all-transparent 32-bit cursor must be detected as transparent"
+            );
+            let _ = DestroyIcon(hid);
+
+            let dot = create_dot_cursor().expect("create_dot_cursor failed");
+            assert!(
+                !is_cursor_handle_transparent(HCURSOR(dot.0)),
+                "visible dot cursor must NOT be detected as transparent"
+            );
+            let _ = DestroyIcon(dot);
+
+            let arrow = LoadCursorW(None, IDC_ARROW).expect("IDC_ARROW failed");
+            assert!(
+                !is_cursor_handle_transparent(arrow),
+                "standard arrow cursor must NOT be detected as transparent"
+            );
+
+            // All-transparent 1-bit monochrome cursor (AND = all 1s, XOR = all 0s)
+            let mut mono_bits = vec![0xFFu8; 32]; // 16x16 top AND mask
+            mono_bits.extend_from_slice(&[0x00u8; 32]); // 16x16 bottom XOR mask
+            let hbm_mono = CreateBitmap(16, 32, 1, 1, Some(mono_bits.as_ptr() as *const _));
+            let ii_mono = ICONINFO {
+                fIcon: false.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_mono,
+                hbmColor: HBITMAP::default(),
+            };
+            let h_mono = CreateIconIndirect(&ii_mono).expect("monochrome cursor failed");
+            let _ = DeleteObject(HGDIOBJ(hbm_mono.0));
+            assert!(
+                is_cursor_handle_transparent(HCURSOR(h_mono.0)),
+                "all-transparent monochrome cursor must be detected as transparent"
+            );
+            let _ = DestroyIcon(h_mono);
+
+            // Legacy solid-black 32-bit cursor (all alpha=0, all RGB=0, AND mask=all 0s -> draws BLACK, not transparent!)
+            let mut bmi: BITMAPINFO = zeroed();
+            bmi.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+            bmi.bmiHeader.biWidth = 16;
+            bmi.bmiHeader.biHeight = -16;
+            bmi.bmiHeader.biPlanes = 1;
+            bmi.bmiHeader.biBitCount = 32;
+            bmi.bmiHeader.biCompression = BI_RGB.0;
+            let mut bits: *mut std::ffi::c_void = null_mut();
+            let hdc = CreateCompatibleDC(HDC::default());
+            let hbm_col = CreateDIBSection(hdc, &bmi, DIB_RGB_COLORS, &mut bits, None, 0)
+                .expect("CreateDIBSection failed");
+            let _ = DeleteDC(hdc);
+            std::ptr::write_bytes(bits as *mut u8, 0, 16 * 16 * 4);
+            let zero_mask = [0x00u8; 32];
+            let hbm_zero_mask = CreateBitmap(16, 16, 1, 1, Some(zero_mask.as_ptr() as *const _));
+            let ii_blk = ICONINFO {
+                fIcon: false.into(),
+                xHotspot: 0,
+                yHotspot: 0,
+                hbmMask: hbm_zero_mask,
+                hbmColor: hbm_col,
+            };
+            let h_blk = CreateIconIndirect(&ii_blk).expect("legacy black cursor failed");
+            let _ = DeleteObject(HGDIOBJ(hbm_col.0));
+            let _ = DeleteObject(HGDIOBJ(hbm_zero_mask.0));
+            assert!(
+                !is_cursor_handle_transparent(HCURSOR(h_blk.0)),
+                "opaque legacy black cursor (AND mask = 0) must NOT be misclassified as transparent"
+            );
+            let _ = DestroyIcon(h_blk);
+        }
+
+        // 11. Live Win32 borderless fullscreen window geometry vs DWM bounds test (no focus steal)
+        unsafe {
+            let hinst: HINSTANCE = GetModuleHandleW(None)
+                .expect("GetModuleHandleW failed")
+                .into();
+            let fs_cls = to_wide("CatCursorTestFsWnd");
+            let wc = WNDCLASSW {
+                lpfnWndProc: Some(away_wnd_proc),
+                hInstance: hinst,
+                lpszClassName: PCWSTR(fs_cls.as_ptr()),
+                ..zeroed()
+            };
+            RegisterClassW(&wc);
+            let fs_hwnd = CreateWindowExW(
+                WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
+                PCWSTR(fs_cls.as_ptr()),
+                PCWSTR(to_wide("TestBorderlessFs").as_ptr()),
+                WS_POPUP,
+                mon.left,
+                mon.top,
+                mon.width(),
+                mon.height(),
+                None,
+                None,
+                hinst,
+                None,
+            )
+            .expect("test fullscreen window creation failed");
+            let _ = ShowWindow(fs_hwnd, SW_SHOWNOACTIVATE);
+            let vis_rect = query_window_visible_rect(fs_hwnd).expect("visible rect failed");
+            let style = GetWindowLongW(fs_hwnd, GWL_STYLE) as u32;
+            let has_frame = (style & WS_CAPTION.0) == WS_CAPTION.0 || (style & WS_THICKFRAME.0) != 0;
+            let is_fs = is_window_fullscreen(&FullscreenCandidate {
+                win_rect: vis_rect,
+                monitor_rect: mon,
+                work_rect: work,
+                has_caption_or_thickframe: has_frame,
+                is_uwp_frame: false,
+                is_shell_or_self: false,
+                is_visible_uncloaked: IsWindowVisible(fs_hwnd).as_bool(),
+                cursor_on_same_monitor: true,
+                quns_busy: false,
+            });
+            let _ = DestroyWindow(fs_hwnd);
+            assert!(
+                is_fs,
+                "live WS_POPUP monitor-covering window ({vis_rect:?} on {mon:?}) must classify as fullscreen"
+            );
         }
     }
 
